@@ -1,0 +1,45 @@
+
+14COcosmo:
+  Formula: CO
+  Is_Advected: true
+  Is_Gas: true
+  Is_RadioNuclide: true
+  MW_g: 29.9981566086
+  FullName: Carbon-14 monoxide
+  Background_VV: 0.0
+
+14COcosmoLS:
+  Formula: CO
+  Is_Advected: true
+  Is_Gas: true
+  Is_RadioNuclide: true
+  MW_g: 29.9981566086
+  FullName: Carbon-14 monoxide
+  Background_VV: 0.0
+
+14CObb:
+  Formula: CO
+  Is_Advected: true
+  Is_Gas: true
+  Is_RadioNuclide: true
+  MW_g: 29.9981566086
+  FullName: Carbon-14 monoxide
+  Background_VV: 0.0
+
+14COch4:
+  Formula: CO
+  Is_Advected: true
+  Is_Gas: true
+  Is_RadioNuclide: true
+  MW_g: 29.9981566086
+  FullName: Carbon-14 monoxide
+  Background_VV: 0.0
+
+14COnmvoc:
+  Formula: CO
+  Is_Advected: true
+  Is_Gas: true
+  Is_RadioNuclide: true
+  MW_g: 29.9981566086
+  FullName: Carbon-14 monoxide
+  Background_VV: 0.0

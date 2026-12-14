@@ -580,8 +580,9 @@ CONTAINS
 ! !USES:
 !
     USE Input_Opt_Mod,  ONLY : OptInput
+    USE PhysConstants,  ONLY : ATM, BOLTZ, T_STP
     USE State_Met_Mod,  ONLY : MetState
-    USE State_Chm_Mod,  ONLY : ChmState
+    USE State_Chm_Mod,  ONLY : ChmState, Ind_
     USE State_Diag_Mod, ONLY : DgnMap
     USE State_Diag_Mod, ONLY : DgnState
     USE State_Grid_Mod, ONLY : GrdState
@@ -616,6 +617,10 @@ CONTAINS
     ! Scalars
     INTEGER               :: D, I, J, L, N, S
     REAL(fp)              :: TmpVal, Conv, LT, GOOD
+
+    ! Dry-air number density at STP [molec cm-3].
+    REAL(f8), PARAMETER   :: AIR_STP = REAL(ATM,f8) / &
+                                     ( REAL(BOLTZ,f8) * REAL(T_STP,f8) ) * 1.0e-6_f8
 
     ! Strings
     CHARACTER(LEN=255)    :: ErrMsg, ThisLoc
@@ -659,6 +664,19 @@ CONTAINS
        ! Free pointer
        mapData => NULL()
 
+    ENDIF
+
+    !=======================================================================
+    ! Copy 14CO to SpeciesConc (Carbon14CO diagnostic) [molec cm-3 @ STP]
+    !=======================================================================
+    IF ( State_Diag%Archive_Conc14CO .AND. Its_Time_for_Chem() ) THEN
+       N = Ind_( '14CO' )
+       IF ( N < 1 ) THEN
+          ErrMsg = 'Conc14CO requires the total 14CO species'
+          CALL GC_Error( ErrMsg, RC, ThisLoc )
+          RETURN
+       ENDIF
+       State_Diag%Conc14CO(:,:,:) = State_Chm%Species(N)%Conc(:,:,:) * AIR_STP
     ENDIF
 
     !=======================================================================

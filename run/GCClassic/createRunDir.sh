@@ -111,6 +111,7 @@ printf "   5. POPs\n"
 printf "   6. Tagged O3\n"
 printf "   7. TransportTracers\n"
 printf "   8. Trace metals\n"
+printf "   9. 14CO\n"
 valid_sim=0
 while [ "${valid_sim}" -eq 0 ]; do
     read -p "${USER_PROMPT}" sim_num
@@ -131,6 +132,8 @@ while [ "${valid_sim}" -eq 0 ]; do
 	sim_name=TransportTracers
     elif [[ ${sim_num} = "8" ]]; then
 	sim_name=metals
+    elif [[ ${sim_num} = "9" ]]; then
+        sim_name=14CO
     else
         valid_sim=0
 	printf "Invalid simulation option. Try again.\n"
@@ -138,6 +141,25 @@ while [ "${valid_sim}" -eq 0 ]; do
 done
 
 RUNDIR_VARS+="RUNDIR_SIM_NAME=$sim_name\n"
+
+if [[ ${sim_name} == 14CO ]]; then
+    printf "${thinline}Choose a 14CO simulation option:${thinline}"
+    printf "  1. Total 14CO-only simulation\n"
+    printf "  2. 14CO + source tracers\n"
+    while true; do
+        read -r -p "${USER_PROMPT}" option_14co || exit 1
+        case "${option_14co}" in
+            1|2) break ;;
+            *) printf "Invalid 14CO option. Try again.\n" ;;
+        esac
+    done
+
+    source_14co=false
+    if [[ ${option_14co} == 2 ]]; then
+        source_14co=true
+    fi
+    RUNDIR_VARS+="RUNDIR_ISOTOPE_SOURCE_TRACERS=$source_14co\n"
+fi
 
 #-----------------------------------------------------------------
 # Ask user to specify full-chemistry simulation options
@@ -367,6 +389,9 @@ while [ "${valid_met}" -eq 0 ]; do
     elif [[ ${met_num} = "3" ]]; then
 	met="geosit"
 	shared_met_settings=${gcdir}/run/shared/settings/geosit/geosit.preprocessed_ll.txt
+	if [[ ${sim_name} == 14CO ]]; then
+	    shared_met_settings=${gcdir}/run/shared/settings/geosit/geosit.preprocessed_0.5x0.625.txt
+	fi
 	RUNDIR_VARS+="RUNDIR_MET_FIELD_CONFIG='HEMCO_Config.rc.gmao_metfields'\n"
     elif [[ ${met_num} = "4" ]]; then
 	met="ModelE2.1"
@@ -678,7 +703,17 @@ fi
 RUNDIR_VARS+="$(cat ${shared_met_settings})\n"   # shared_met_settings needs to be included after RUNDIR_GRID_DIR is defined
 
 # Set timesteps according to grid resolution
-if [[ ${grid_res} = "05x0625" ]] || [[ ${grid_res} = "025x03125" ]]; then
+if [[ ${sim_name} == 14CO ]]; then
+    # Use the maximum transport step from Check_Time_Steps in input_mod.F90.
+    case "${grid_res}" in
+        4x5)                   transport_ts=1800 ;;
+        2x25)                  transport_ts=900 ;;
+        05x0625)               transport_ts=600 ;;
+        025x03125|0125x015625)  transport_ts=300 ;;
+    esac
+    RUNDIR_VARS+="RUNDIR_TRANSPORT_TS='${transport_ts}'\n"
+    RUNDIR_VARS+="RUNDIR_CHEMISTRY_TS='$((2 * transport_ts))'\n"
+elif [[ ${grid_res} = "05x0625" ]] || [[ ${grid_res} = "025x03125" ]]; then
     RUNDIR_VARS+="RUNDIR_TRANSPORT_TS='300'\n"
     RUNDIR_VARS+="RUNDIR_CHEMISTRY_TS='600'\n"
 elif  [[ ${grid_res} = "0125x015625" ]]; then
@@ -1041,6 +1076,12 @@ chmod 744 ${rundir}/archiveRun.sh
 
 # Copy species database
 cp -r ${gcdir}/run/shared/species_database.yml ${rundir}
+if [[ ${sim_name} == 14CO ]]; then
+    cat "${gcdir}/run/shared/species_database_14co.yml" >> "${rundir}/species_database.yml"
+    cp "${gcdir}/run/GCClassic/README.14CO.md" "${rundir}"
+    cp "${gcdir}/run/GCClassic/Restarts/generate_zero_restart.py" \
+       "${gcdir}/run/GCClassic/Restarts/generate_zero_restart.R" "${rundir}/Restarts" || exit 1
+fi
 
 # Append APM or TOMAS species to species database
 # Also copy APM input files to the run directory
@@ -1078,6 +1119,9 @@ elif [[ "x${sim_name}" == "xHg"   ||
       "x${sim_name}" == "xTransportTracers" ]]; then
     startdate='20190101'
     enddate='20190201'
+elif [[ ${sim_name} == 14CO ]]; then
+    startdate='20210101'
+    enddate='20210201'
 elif [[ "x${sim_name}" == "xmetals" ]]; then
     startdate='20110101'
     enddate='20110201'
@@ -1215,7 +1259,8 @@ echo -e "$RUNDIR_VARS" > ${rundir_config_log}
 
 # Initialize run directory
 # NOTE: This also copies configuration files to the run directory!
-${srcrundir}/init_rd.sh ${rundir_config_log}
+${srcrundir}/init_rd.sh ${rundir_config_log} || exit 1
+
 
 #--------------------------------------------------------------------
 # Print run directory setup info to screen
@@ -1223,7 +1268,11 @@ ${srcrundir}/init_rd.sh ${rundir_config_log}
 
 printf "\n  -- See ${rundir_config_dirname}/${rundir_config_logname} for summary of default run directory settings"
 printf "\n  -- This run directory has been set up to start on ${startdate}"
-printf "\n  -- A restart file for this date has been copied to the Restarts subdirectory"
+if [[ ${sim_name} == 14CO ]]; then
+    printf "\n  -- Supply a restart or use one of the optional zero-restart scripts in Restarts/"
+else
+    printf "\n  -- A restart file for this date has been copied to the Restarts subdirectory"
+fi
 printf "\n  -- You may add more restart files using format GEOSChem.Restart.YYYYMMDD_HHmmz.nc4"
 printf "\n  -- Change simulation start and end dates in configuration file geoschem_config.yml"
 printf "\n  -- Default frequency and duration of diagnostics are set to monthly"
@@ -1264,8 +1313,10 @@ s3_cp=$(getS3CopyCmd "${is_aws}")
 loc_root="${rundir}/Restarts"
 
 # Copy the proper restart file to the run directory Restarts/ folder
-copyRestartToRunDir "${sim_name}" "${sim_extra_option}" \
+if [[ ${sim_name} != 14CO ]]; then
+    copyRestartToRunDir "${sim_name}" "${sim_extra_option}" \
 		    "${rst_root}" "${loc_root}"
+fi
 
 # Change time cycle flags in HEMCO_Config.rc for those simulations
 # in which the restart files do not contain all species

@@ -10,6 +10,7 @@ HEMCO/.gitignore
 *.patch
 *.diff
 gcclassic
+!GCClassic/
 diffs
 bak
 misc

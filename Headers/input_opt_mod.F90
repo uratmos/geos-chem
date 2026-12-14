@@ -82,6 +82,7 @@ MODULE Input_Opt_Mod
      LOGICAL                     :: ITS_A_TAGO3_SIM
      LOGICAL                     :: ITS_A_TRACEMETAL_SIM
      LOGICAL                     :: ITS_A_TRACER_SIM
+     LOGICAL                     :: ITS_A_14CO_SIM
      LOGICAL                     :: VerboseRequested
      CHARACTER(LEN=10)           :: VerboseOnCores
      LOGICAL                     :: Verbose
@@ -577,6 +578,7 @@ CONTAINS
     Input_Opt%ITS_A_TAGO3_SIM        = .FALSE.
     Input_Opt%ITS_A_TRACEMETAL_SIM   = .FALSE.
     Input_Opt%ITS_A_TRACER_SIM       = .FALSE.
+    Input_Opt%ITS_A_14CO_SIM         = .FALSE.
     Input_Opt%VerboseRequested       = .FALSE.
     Input_Opt%VerboseOnCores         = ''
     Input_Opt%Verbose                = .FALSE.

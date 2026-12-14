@@ -3738,6 +3738,7 @@ CONTAINS
          Input_Opt%ITS_A_MERCURY_SIM                                    .or. &
          Input_Opt%ITS_A_POPS_SIM                                       .or. &
          Input_Opt%ITS_A_TAGO3_SIM                                      .or. &
+         Input_Opt%ITS_A_14CO_SIM                                       .or. &
          Input_Opt%ITS_A_TRACER_SIM                                     .or. &
          Input_Opt%ITS_A_TRACEMETAL_SIM ) THEN
 

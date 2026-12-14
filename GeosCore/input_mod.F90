@@ -424,12 +424,13 @@ CONTAINS
          TRIM(Sim) /= 'METALS'                                         .and. &
          TRIM(Sim) /= 'POPS'                                           .and. &
          TRIM(Sim) /= 'TAGO3'                                          .and. &
+         TRIM(Sim) /= '14CO'                                           .and. &
          TRIM(Sim) /= 'TRANSPORTTRACERS' ) THEN
          
        errMsg = Trim( Input_Opt%SimulationName) // ' is not a'            // &
                 ' valid simulation. Supported simulations are:'           // &
                 ' aerosol, carbon, fullchem, Hg, Metals, POPs,'           // &
-                ' TransportTracers, or TagO3.'
+                ' TransportTracers, 14CO, or TagO3.'
        CALL GC_Error( errMsg, RC, thisLoc )
        RETURN
     ENDIF
@@ -442,6 +443,7 @@ CONTAINS
     Input_Opt%ITS_A_TRACEMETAL_SIM = ( TRIM(Sim) == 'METALS'                )
     Input_Opt%ITS_A_POPS_SIM       = ( TRIM(Sim) == 'POPS'                  )
     Input_Opt%ITS_A_TAGO3_SIM      = ( TRIM(Sim) == 'TAGO3'                 )
+    Input_Opt%ITS_A_14CO_SIM       = ( TRIM(Sim) == '14CO'                  )
     Input_Opt%ITS_A_TRACER_SIM     = ( TRIM(Sim) == 'TRANSPORTTRACERS'      )
 
     !------------------------------------------------------------------------

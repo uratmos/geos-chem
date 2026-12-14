@@ -1,0 +1,35 @@
+#------------------------------------------------------------------------------
+#                  GEOS-Chem Global Chemical Transport Model                  !
+#------------------------------------------------------------------------------
+#BOP
+#
+# !MODULE: HEMCO_Diagn.rc
+#
+# !DESCRIPTION: Configuration file for netCDF diagnostic output from HEMCO.
+#\\
+#\\
+# !REMARKS:
+#  Customized for the 14CO simulation.
+#
+# !REVISION HISTORY:
+#  13 Feb 2018 - E. Lundgren - Initial version
+#EOP
+#------------------------------------------------------------------------------
+#BOC
+# Emissions of total 14CO. For a source, use the GC_14CO extension number
+# and category below. The total uses -1 to include all HEMCO emissions.
+# Dim 3 gives the flux in each layer. Dim 2 gives the column-integrated flux.
+#
+# Name                 Spec          ExtNr  Cat  Hier  Dim  OutUnit
+Emis14CO_Total         14CO             -1   -1    -1    3  kg/m2/s
+Emis14CO_Cosmic        14CO            140   90    -1    3  kg/m2/s
+Emis14CO_Methane       14CO            140   21    -1    3  kg/m2/s
+Emis14CO_NMVOC         14CO            140   20    -1    2  kg/m2/s
+Emis14CO_Fire          14CO            140    1    -1    2  kg/m2/s
+#
+# Optional when the stratospheric cosmogenic source tracer is transported:
+#Emis14CO_CosmicLS     14COcosmoLS     140   91    -1    3  kg/m2/s
+# Optional for direct use of the legacy GFED extension:
+#Emis14CO_FireGFED     14CO            111    1    -1    2  kg/m2/s
+
+#EOC

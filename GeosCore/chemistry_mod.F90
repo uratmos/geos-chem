@@ -71,6 +71,8 @@ CONTAINS
     USE POPS_MOD,         ONLY : CHEMPOPS
     USE RnPbBe_MOD,       ONLY : CHEMRnPbBe
     USE RPMARES_MOD,      ONLY : DO_RPMARES
+    USE POPS_MOD,         ONLY : CHEMPOPS
+    USE Carbon14CO_MOD,   ONLY : CHEM14CO
     USE SEASALT_MOD,      ONLY : CHEMSEASALT
     USE SULFATE_MOD,      ONLY : CHEMSULFATE
     USE State_Chm_Mod,    ONLY : ChmState
@@ -856,6 +858,26 @@ CONTAINS
 
           IF ( Input_Opt%useTimers ) THEN
              CALL Timer_End( "=> Aerosol chem", RC )
+          ENDIF
+
+       !=====================================================================
+       ! 14CO
+       !=====================================================================
+       ELSE IF ( Input_Opt%ITS_A_14CO_SIM ) THEN
+
+          ! Do 14CO chemistry
+          CALL Chem14CO( Input_Opt  = Input_Opt,                             &
+                           State_Chm  = State_Chm,                           &
+                           State_Grid = State_Grid,                          &
+                           State_Met  = State_Met,                           &
+                           State_Diag = State_Diag,                          &
+                           RC         = RC                                  )
+
+          ! Trap potential errors
+          IF ( RC /= GC_SUCCESS ) THEN
+             ErrMsg = 'Error encountered in "Chem14CO"!'
+             CALL GC_Error( ErrMsg, RC, ThisLoc )
+             RETURN
           ENDIF
 
        !=====================================================================

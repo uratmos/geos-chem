@@ -959,7 +959,7 @@ PROGRAM GEOS_Chem
        !          ***** O B S P A C K   D I A G N O S T I C S *****
        !=====================================================================
        IF ( Input_Opt%Do_ObsPack .and. &
-          ( ELAPSED_TODAY == 0 ) .and. notDryRun ) THEN
+          ( ELAPSED_TODAY == 0 .OR. (Input_Opt%ITS_A_14CO_SIM .AND. ELAPSED_SEC == 0) ) .and. notDryRun ) THEN
 
           IF ( Input_Opt%useTimers ) THEN
              CALL Timer_Start( "Diagnostics", RC )
@@ -1818,6 +1818,12 @@ PROGRAM GEOS_Chem
                                   State_Chm, State_Diag, State_Grid,         &
                                   State_Met, RC                             )
 
+             ! Trap potential errors
+             IF ( RC /= GC_SUCCESS ) THEN
+                ErrMsg = 'Error encountered in "ObsPack_Sample"!'
+                CALL Error_Stop( ErrMsg, ThisLoc )
+             ENDIF
+
              IF ( Input_Opt%useTimers ) THEN
                 CALL Timer_End( "Diagnostics", RC )
              ENDIF
@@ -2036,7 +2042,7 @@ PROGRAM GEOS_Chem
 
        ! Write any remaining ObsPack data to disk, and immediately
        ! thereafter free the ObsPack pointer fields of State_Diag
-       IF ( ASSOCIATED( State_Diag%ObsPack_id ) ) THEN
+       IF ( ASSOCIATED( State_Diag%ObsPack_id ) .or. Input_Opt%ITS_A_14CO_SIM ) THEN
           CALL ObsPack_Write_Output( Input_Opt, State_Diag, RC )
           IF ( RC /= GC_SUCCESS ) THEN
              ErrMsg = 'Error encountered in "ObsPack_Write_Output"!'

@@ -63,6 +63,7 @@ add_library(GeosCore
   planeflight_mod.F90
   pops_mod.F90
   RnPbBe_mod.F90
+  carbon14co_mod.F90
   rpmares_mod.F90
   seasalt_mod.F90
   set_global_ch4_mod.F90

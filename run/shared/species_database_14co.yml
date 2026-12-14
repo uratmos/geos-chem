@@ -1,0 +1,9 @@
+
+14CO:
+  Formula: CO
+  Is_Advected: true
+  Is_Gas: true
+  Is_RadioNuclide: true
+  MW_g: 29.9981566086
+  FullName: Carbon-14 monoxide
+  Background_VV: 1.0e-20

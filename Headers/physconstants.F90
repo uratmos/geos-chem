@@ -69,6 +69,9 @@ MODULE PHYSCONSTANTS
   ! ATM : Standard atmosphere [Pa]  (Source: NIST, 2014)
   REAL(fp), PARAMETER :: ATM = 1.01325e+5_fp
 
+  ! Standard temperature for STP [K], equivalent to 0 degrees Celsius
+  REAL(fp), PARAMETER :: T_STP = 273.15_fp
+
   ! PLANK : Plank's constant
   REAL(fp), PARAMETER :: PLANCK = 6.62606957e-34_fp
 

@@ -125,6 +125,20 @@ MODULE State_Diag_Mod
      TYPE(DgnMap),       POINTER :: Map_ConcAfterChem
      LOGICAL                     :: Archive_ConcAfterChem
 
+     !%%%%%  Carbon-14 monoxide diagnostics %%%%%
+
+     REAL(f8), POINTER :: Conc14CO(:,:,:)
+     LOGICAL           :: Archive_Conc14CO
+
+     REAL(f8), POINTER :: Carbon14COBurden(:,:)
+     LOGICAL           :: Archive_Carbon14COBurden
+
+     REAL(f8), POINTER :: Carbon14COOHLoss(:,:)
+     LOGICAL           :: Archive_Carbon14COOHLoss
+
+     REAL(f8), POINTER :: Carbon14CODecay(:,:)
+     LOGICAL           :: Archive_Carbon14CODecay
+
 #ifdef ADJOINT
      ! Adjoint variables for diagnostic output
      REAL(f8),           POINTER :: SpeciesAdj(:,:,:,:)
@@ -1317,6 +1331,7 @@ MODULE State_Diag_Mod
      INTEGER                     :: ObsPack_nObs
      CHARACTER(LEN=1),   POINTER :: ObsPack_CharArray    (:,:)
      CHARACTER(LEN=200), POINTER :: ObsPack_Id           (:  )
+     INTEGER,            POINTER :: ObsPack_14CO_Id      (:  )
      INTEGER,            POINTER :: ObsPack_nSamples     (:  )
      INTEGER,            POINTER :: ObsPack_Strategy     (:  )
      REAL(f4),           POINTER :: ObsPack_Latitude     (:  )
@@ -1328,6 +1343,7 @@ MODULE State_Diag_Mod
      REAL(f8),           POINTER :: ObsPack_Ival_Start   (:  )
      REAL(f8),           POINTER :: ObsPack_Ival_Center  (:  )
      REAL(f8),           POINTER :: ObsPack_Ival_End     (:  )
+     REAL(f8),       ALLOCATABLE :: ObsPack_Samp_Secs    (:  )
 
      ! ObsPack outputs (add more if necessary)
      REAL(f4),           POINTER :: ObsPack_P            (:  )
@@ -1577,6 +1593,16 @@ CONTAINS
     State_Diag%ConcAfterChem                       => NULL()
     State_Diag%Map_ConcAfterChem                   => NULL()
     State_Diag%Archive_ConcAfterChem               = .FALSE.
+
+    ! Carbon-14 monoxide diagnostics
+    State_Diag%Conc14CO                            => NULL()
+    State_Diag%Archive_Conc14CO                    = .FALSE.
+    State_Diag%Carbon14COBurden                    => NULL()
+    State_Diag%Archive_Carbon14COBurden            = .FALSE.
+    State_Diag%Carbon14COOHLoss                    => NULL()
+    State_Diag%Archive_Carbon14COOHLoss            = .FALSE.
+    State_Diag%Carbon14CODecay                     => NULL()
+    State_Diag%Archive_Carbon14CODecay             = .FALSE.
 
 #ifdef ADJOINT
     State_Diag%SpeciesAdj                          => NULL()
@@ -2708,6 +2734,8 @@ CONTAINS
     State_Diag%ObsPack_OutFile                     =  ''
     State_Diag%ObsPack_nObs                        =  0
     State_Diag%ObsPack_Id                          => NULL()
+    State_Diag%ObsPack_CharArray                   => NULL()
+    State_Diag%ObsPack_14CO_Id                     => NULL()
     State_Diag%ObsPack_nSamples                    => NULL()
     State_Diag%ObsPack_Strategy                    => NULL()
     State_Diag%ObsPack_Latitude                    => NULL()
@@ -4589,6 +4617,83 @@ CONTAINS
 !###                                State_Chm, State_Diag, RC                   )
 !###       IF ( RC /= GC_SUCCESS ) RETURN
 !###    ENDIF
+
+    !=======================================================================
+    ! The following diagnostic quantities are only relevant for:
+    !
+    ! THE 14CO SPECIALTY SIMULATION
+    !=======================================================================
+    IF ( Input_Opt%ITS_A_14CO_SIM ) THEN
+
+       !--------------------------------------------------------------------
+       ! VMR of 14CO in molecules cm-3 @ STP
+       !--------------------------------------------------------------------
+       diagID = 'Conc14CO'
+       CALL Init_and_Register(                                               &
+            Input_Opt      = Input_Opt,                                      &
+            State_Chm      = State_Chm,                                      &
+            State_Diag     = State_Diag,                                     &
+            State_Grid     = State_Grid,                                     &
+            DiagList       = Diag_List,                                      &
+            TaggedDiagList = TaggedDiag_List,                                &
+            Ptr2Data       = State_Diag%Conc14CO,                            &
+            archiveData    = State_Diag%Archive_Conc14CO,                    &
+            diagId         = diagId,                                         &
+            RC             = RC                                             )
+       IF ( RC /= GC_SUCCESS ) RETURN
+
+       !--------------------------------------------------------------------
+       ! Burden of 14CO in kg
+       !--------------------------------------------------------------------
+       diagID = 'Carbon14COBurden'
+       CALL Init_and_Register(                                               &
+            Input_Opt      = Input_Opt,                                      &
+            State_Chm      = State_Chm,                                      &
+            State_Diag     = State_Diag,                                     &
+            State_Grid     = State_Grid,                                     &
+            DiagList       = Diag_List,                                      &
+            TaggedDiagList = TaggedDiag_List,                                &
+            Ptr2Data       = State_Diag%Carbon14COBurden,                    &
+            archiveData    = State_Diag%Archive_Carbon14COBurden,            &
+            diagId         = diagId,                                         &
+            RC             = RC                                             )
+       IF ( RC /= GC_SUCCESS ) RETURN
+
+       !--------------------------------------------------------------------
+       ! Chemical loss rate of 14CO in kg s-1
+       !--------------------------------------------------------------------
+       diagID = 'Carbon14COOHLoss'
+       CALL Init_and_Register(                                               &
+            Input_Opt      = Input_Opt,                                      &
+            State_Chm      = State_Chm,                                      &
+            State_Diag     = State_Diag,                                     &
+            State_Grid     = State_Grid,                                     &
+            DiagList       = Diag_List,                                      &
+            TaggedDiagList = TaggedDiag_List,                                &
+            Ptr2Data       = State_Diag%Carbon14COOHLoss,                    &
+            archiveData    = State_Diag%Archive_Carbon14COOHLoss,            &
+            diagId         = diagId,                                         &
+            RC             = RC                                             )
+       IF ( RC /= GC_SUCCESS ) RETURN
+
+       !--------------------------------------------------------------------
+       ! Radioactive decay loss rate of 14CO in kg s-1
+       !--------------------------------------------------------------------
+       diagID = 'Carbon14CODecay'
+       CALL Init_and_Register(                                               &
+            Input_Opt      = Input_Opt,                                      &
+            State_Chm      = State_Chm,                                      &
+            State_Diag     = State_Diag,                                     &
+            State_Grid     = State_Grid,                                     &
+            DiagList       = Diag_List,                                      &
+            TaggedDiagList = TaggedDiag_List,                                &
+            Ptr2Data       = State_Diag%Carbon14CODecay,                     &
+            archiveData    = State_Diag%Archive_Carbon14CODecay,             &
+            diagId         = diagId,                                         &
+            RC             = RC                                             )
+       IF ( RC /= GC_SUCCESS ) RETURN
+
+    ENDIF
 
     !=======================================================================
     ! The following diagnostic quantities are only relevant for:
@@ -14571,6 +14676,33 @@ CONTAINS
        IF ( isRank    ) Rank  = 3
        IF ( isTagged  ) TagId = 'ALL'
        IF ( isSrcType ) SrcType  = KINDVAL_F8
+
+    ELSE IF ( TRIM( Name_AllCaps ) == 'CONC14CO' ) THEN
+       IF ( isDesc    ) Desc    = 'Total 14CO concentration at STP (273.15 K and 101325 Pa)'
+       IF ( isUnits   ) Units   = 'molec cm-3'
+       IF ( isRank    ) Rank    = 3
+       IF ( isSrcType ) SrcType = KINDVAL_F8
+
+    ELSE IF ( TRIM( Name_AllCaps ) == 'CARBON14COBURDEN' ) THEN
+       IF ( isDesc    ) Desc    = 'Total 14CO column burden after chemistry'
+       IF ( isUnits   ) Units   = 'kg'
+       IF ( isRank    ) Rank    = 2
+       IF ( isSrcType ) SrcType = KINDVAL_F8
+       IF ( isOutType ) OutType = KINDVAL_F8
+
+    ELSE IF ( TRIM( Name_AllCaps ) == 'CARBON14COOHLOSS' ) THEN
+       IF ( isDesc    ) Desc    = 'Total 14CO column removal rate from OH oxidation'
+       IF ( isUnits   ) Units   = 'kg s-1'
+       IF ( isRank    ) Rank    = 2
+       IF ( isSrcType ) SrcType = KINDVAL_F8
+       IF ( isOutType ) OutType = KINDVAL_F8
+
+    ELSE IF ( TRIM( Name_AllCaps ) == 'CARBON14CODECAY' ) THEN
+       IF ( isDesc    ) Desc    = 'Total 14CO column removal rate from radioactive decay'
+       IF ( isUnits   ) Units   = 'kg s-1'
+       IF ( isRank    ) Rank    = 2
+       IF ( isSrcType ) SrcType = KINDVAL_F8
+       IF ( isOutType ) OutType = KINDVAL_F8
 
     ELSE IF ( TRIM( Name_AllCaps ) == 'SPECIESCONCMND' ) THEN
        IF ( isDesc    ) Desc  = 'Concentration of species'

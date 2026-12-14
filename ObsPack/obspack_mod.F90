@@ -7,7 +7,8 @@
 !
 ! !DESCRIPTION: Module OBSPACK\_MOD contains variables and routines
 !  which to sample a GEOS-Chem model simulation for in situ observations
-!  contained in an ObsPack file.
+!  contained in an ObsPack file. The 14CO simulation also supports historical
+!  files with explicit sampling bounds and intervals that cross midnight.
 !\\
 !\\
 ! !INTERFACE:
@@ -17,9 +18,22 @@ MODULE ObsPack_Mod
 ! !USES:
 !
   USE Precision_Mod    ! For GEOS-Chem Precision (fp)
+  USE State_Diag_Mod, ONLY : DgnState
 
   IMPLICIT NONE
   PRIVATE
+
+#include "netcdf.inc"
+
+  ! Daily output batches may stay active after midnight if a sample spans days.
+  TYPE :: Pending_Day
+     TYPE(DgnState) :: Data
+     REAL(f8) :: Last_End
+     TYPE(Pending_Day), POINTER :: Next => NULL()
+  END TYPE Pending_Day
+  TYPE(Pending_Day), POINTER :: Pending => NULL()
+  INTEGER, PARAMETER :: Duration_Weighted = 5
+
 !
 ! !PUBLIC MEMBER FUNCTIONS:
 !
@@ -29,11 +43,11 @@ MODULE ObsPack_Mod
   PUBLIC  :: ObsPack_Write_Output
   PUBLIC  :: ObsPack_SpeciesMap_Init
   PUBLIC  :: ObsPack_SpeciesMap_Cleanup
+  PUBLIC  :: ObsPack_Get_Indices
 !
 ! !PRIVATE MEMBER FUNCTIONS:
 !
   PRIVATE :: ObsPack_Read_Input
-  PRIVATE :: ObsPack_Get_Indices
   PRIVATE :: Seconds_Since_1970
 !
 ! !AUTHOR:
@@ -121,6 +135,11 @@ CONTAINS
     !=======================================================================
     ! OBSPACK_INIT begins here
     !=======================================================================
+
+    IF ( Input_Opt%ITS_A_14CO_SIM ) THEN
+       CALL ObsPack_14CO_Init( yyyymmdd, hhmmss, Input_Opt, State_Diag, RC )
+       RETURN
+    ENDIF
 
     ! Initialize
     RC       =  GC_SUCCESS
@@ -715,6 +734,11 @@ CONTAINS
 !------------------------------------------------------------------------------
 !BOC
 
+    IF ( Input_Opt%ITS_A_14CO_SIM ) THEN
+       CALL ObsPack_14CO_Cleanup( Input_Opt, State_Diag, RC )
+       RETURN
+    ENDIF
+
     ! Assume success
     RC = GC_SUCCESS
 
@@ -927,6 +951,11 @@ CONTAINS
     !=======================================================================
     ! ObsPack_Write_Output begins here!
     !=======================================================================
+
+    IF ( Input_Opt%ITS_A_14CO_SIM ) THEN
+       CALL ObsPack_14CO_Write_Output( Input_Opt, State_Diag, RC )
+       RETURN
+    ENDIF
 
     ! Initialize
     RC       =  GC_SUCCESS
@@ -1359,6 +1388,12 @@ CONTAINS
     !========================================================================
     ! ObsPack_Sample begins here
     !========================================================================
+
+    IF ( Input_Opt%ITS_A_14CO_SIM ) THEN
+       CALL ObsPack_14CO_Sample( yyyymmdd, hhmmss, Input_Opt, State_Chm, &
+                                State_Diag, State_Grid, State_Met, RC )
+       RETURN
+    ENDIF
 
     ! Initialize
     RC        =  GC_SUCCESS
@@ -2078,4 +2113,1559 @@ CONTAINS
 
   END SUBROUTINE ObsPack_SpeciesMap_Cleanup
 !EOC
+!------------------------------------------------------------------------------
+!                  GEOS-Chem Global Chemical Transport Model                  !
+!------------------------------------------------------------------------------
+!BOP
+!
+! !IROUTINE: ObsPack_14CO_Init
+!
+! !DESCRIPTION: Subroutine OBSPACK\_INIT reads information from
+!  the input ObsPack file in order to initialize the obspack
+!  diagnostic.  It allocates memory in the obs array.  If this
+!  structure is already allocated, the routine presumes that the
+!  current samples need to be written out before the new ObsPack
+!  information is read.  In that case, OBSPACK\_WRITE\_OUTPUT is
+!  called.
+!\\
+!\\
+! !INTERFACE:
+!
+  SUBROUTINE ObsPack_14CO_Init( yyyymmdd, hhmmss, Input_Opt, State_Diag, RC )
+!
+! !USES:
+!
+    USE ErrCode_Mod
+    USE Error_Mod,      ONLY : Debug_Msg
+    USE File_Mod,       ONLY : File_Exists
+    USE Input_Opt_Mod,  ONLY : OptInput
+    USE State_Diag_Mod, ONLY : DgnState
+    USE Time_Mod,       ONLY : Expand_Date, Ymd_Extract
+!
+! !INPUT PARAMETERS:
+!
+    INTEGER,        INTENT(IN)    :: yyyymmdd    ! Current date
+    INTEGER,        INTENT(IN)    :: hhmmss      ! Current time
+    TYPE(OptInput), INTENT(IN)    :: Input_Opt   ! Input Options object
+!
+! !INPUT/OUTPUT PARAMETERS:
+!
+    TYPE(DgnState), INTENT(INOUT) :: State_Diag   ! Chemistry State object
+!
+! !OUTPUT PARAMETERS:
+!
+    INTEGER,        INTENT(OUT)   :: RC          ! Success or failure?
+!
+! !REVISION HISTORY
+!  05 Dec 2018 - R. Yantosca - Implemented into the standard GEOS-Chem code
+!  See https://github.com/geoschem/geos-chem for complete history
+!EOP
+!------------------------------------------------------------------------------
+!BOC
+!
+! !LOCAL VARIABLES:
+!
+    ! Scalars
+    INTEGER            :: Yr, Mo, Da
+    REAL(f8)           :: Day_Start
+
+    ! Strings
+    CHARACTER(LEN=255) :: ErrMsg, ThisLoc
+
+    !=======================================================================
+    ! ObsPack_14CO_Init begins here
+    !=======================================================================
+
+    ! Initialize
+    RC       =  GC_SUCCESS
+    ErrMsg   = ''
+    ThisLoc  = ' -> at ObsPack_14CO_Init (in module ObsPack/obspack_mod.F90'
+
+    ! Assume that there are ObsPack data for today
+    State_Diag%Do_ObsPack = .TRUE.
+
+    IF ( Input_Opt%Verbose ) THEN
+       CALL DEBUG_MSG( '### ObsPack_14CO_Init: starting' )
+    ENDIF
+
+    !-----------------------------------------------------------------------
+    ! If obs array is already allocated, assume that we need to
+    ! write out existing results before reading new input.  This
+    ! could happen in a multi-day run with daily input files.
+    !-----------------------------------------------------------------------
+    CALL Ymd_Extract( yyyymmdd, Yr, Mo, Da )
+    Day_Start = Seconds_Since_1970( Yr, Mo, Da, 0, 0, 0 )
+    IF ( ASSOCIATED( State_Diag%ObsPack_14CO_Id ) ) THEN
+       IF ( MAXVAL( State_Diag%ObsPack_Ival_End ) >= Day_Start ) THEN
+          CALL Retain_Day_14CO( State_Diag )
+       ELSE
+          CALL Write_Day_14CO( Input_Opt, State_Diag, RC )
+       ENDIF
+       IF ( RC /= GC_SUCCESS ) RETURN
+    ENDIF
+
+    ! Reset the number of observations
+    State_Diag%ObsPack_nObs = 0
+
+    !-----------------------------------------------------------------------
+    ! Form input and output file names with daily timestamps.
+    ! Example: flask_input.2011063000_2011070100.nc and
+    ! flask_output.2011063000_2011070100.nc. The current
+    ! implementation uses today's time for the first timestamp, and
+    ! today's time plus 24 hours for the second.  We could also use
+    ! the IVALb and IVALe times, if the input files have been
+    ! processed accordingly
+    !-----------------------------------------------------------------------
+    State_Diag%ObsPack_InFile  = TRIM( Input_Opt%ObsPack_InputFile  )
+    State_Diag%ObsPack_OutFile = TRIM( Input_Opt%ObsPack_OutputFile )
+
+    ! Replace YYYYMMDD with date and time
+    CALL Expand_Date( State_Diag%ObsPack_InFile,  yyyymmdd, hhmmss )
+    CALL Expand_Date( State_Diag%ObsPack_OutFile, yyyymmdd, hhmmss )
+
+    ! If we can't find a ObsPack file for today's date, return
+    IF ( .NOT. FILE_EXISTS( TRIM( State_Diag%ObsPack_InFile ) ) ) THEN
+       State_Diag%Do_ObsPack = .FALSE.
+       State_Diag%ObsPack_nObs = 0
+       RETURN
+    ENDIF
+
+    !-----------------------------------------------------------------------
+    ! Get the list of lon/lat/alt at which to save out GEOS-Chem data
+    !-----------------------------------------------------------------------
+    CALL ObsPack_14CO_Read_Input( Input_Opt, State_Diag, Day_Start, RC )
+    IF ( RC /= GC_SUCCESS ) THEN
+       ErrMsg = 'Error encountered in "ObsPack_14CO_Read_Input"!'
+       CALL GC_Error( ErrMsg, RC, ThisLoc )
+       RETURN
+    ENDIF
+
+    !-----------------------------------------------------------------------
+    ! Print info about diagnostics that will be saved out
+    !-----------------------------------------------------------------------
+    IF ( Input_Opt%amIRoot ) THEN
+
+       ! Print info
+       WRITE( 6, '(/,a)' ) REPEAT( '=', 79 )
+       WRITE( 6, 100     ) yyyymmdd
+       WRITE( 6, 110     ) TRIM( State_Diag%ObsPack_InFile  )
+       WRITE( 6, 120     ) TRIM( State_Diag%ObsPack_OutFile )
+       WRITE( 6, 130     ) State_Diag%ObsPack_nObs
+       WRITE( 6, 140     ) State_Diag%ObsPack_nSpecies
+       WRITE( 6, '(a,/)' ) REPEAT( '=', 79 )
+
+       ! FORMAT statements
+ 100   FORMAT( 'OBSPACK for date ',     i8  )
+ 110   FORMAT( '-> Input file     : ', a   )
+ 120   FORMAT( '-> Output file    : ', a   )
+ 130   FORMAT( '-> # observations : ', i10 )
+ 140   FORMAT( '-> # species/obs  : ', i10 )
+
+    ENDIF
+
+  END SUBROUTINE ObsPack_14CO_Init
+!EOC
+
+!------------------------------------------------------------------------------
+!BOP
+!
+! !IROUTINE: Retain_Day_14CO
+!
+! !DESCRIPTION: Preserves a daily output batch when a duration-weighted
+!  observation continues after midnight.
+!\\
+!\\
+! !INTERFACE:
+!
+  SUBROUTINE Retain_Day_14CO( State_Diag )
+!
+! !INPUT/OUTPUT PARAMETERS:
+!
+    TYPE(DgnState), INTENT(INOUT) :: State_Diag       ! Diagnostic state
+!
+!EOP
+!------------------------------------------------------------------------------
+!BOC
+    TYPE(Pending_Day), POINTER :: Day
+
+    ALLOCATE(Day)
+    Day%Last_End = MAXVAL(State_Diag%ObsPack_Ival_End)
+    Day%Data%ObsPack_nObs = State_Diag%ObsPack_nObs
+    Day%Data%ObsPack_nSpecies = State_Diag%ObsPack_nSpecies
+    Day%Data%ObsPack_OutFile = State_Diag%ObsPack_OutFile
+    ! The species map lives for the whole simulation.
+    Day%Data%ObsPack_Species_Ind => State_Diag%ObsPack_Species_Ind
+    Day%Data%ObsPack_Species_Name => State_Diag%ObsPack_Species_Name
+    Day%Data%ObsPack_Species_LName => State_Diag%ObsPack_Species_LName
+
+    ! Transfer ownership of per-file data to the pending batch.
+    Day%Data%ObsPack_14CO_Id => State_Diag%ObsPack_14CO_Id
+    NULLIFY( State_Diag%ObsPack_14CO_Id )
+    Day%Data%ObsPack_nSamples => State_Diag%ObsPack_nSamples
+    NULLIFY( State_Diag%ObsPack_nSamples )
+    Day%Data%ObsPack_Latitude => State_Diag%ObsPack_Latitude
+    NULLIFY( State_Diag%ObsPack_Latitude )
+    Day%Data%ObsPack_Longitude => State_Diag%ObsPack_Longitude
+    NULLIFY( State_Diag%ObsPack_Longitude )
+    Day%Data%ObsPack_Altitude => State_Diag%ObsPack_Altitude
+    NULLIFY( State_Diag%ObsPack_Altitude )
+    Day%Data%ObsPack_Ival_Start => State_Diag%ObsPack_Ival_Start
+    NULLIFY( State_Diag%ObsPack_Ival_Start )
+    Day%Data%ObsPack_Ival_End => State_Diag%ObsPack_Ival_End
+    NULLIFY( State_Diag%ObsPack_Ival_End )
+    Day%Data%ObsPack_U => State_Diag%ObsPack_U
+    NULLIFY( State_Diag%ObsPack_U )
+    Day%Data%ObsPack_V => State_Diag%ObsPack_V
+    NULLIFY( State_Diag%ObsPack_V )
+    Day%Data%ObsPack_BLH => State_Diag%ObsPack_BLH
+    NULLIFY( State_Diag%ObsPack_BLH )
+    Day%Data%ObsPack_Q => State_Diag%ObsPack_Q
+    NULLIFY( State_Diag%ObsPack_Q )
+    Day%Data%ObsPack_P => State_Diag%ObsPack_P
+    NULLIFY( State_Diag%ObsPack_P )
+    Day%Data%ObsPack_T => State_Diag%ObsPack_T
+    NULLIFY( State_Diag%ObsPack_T )
+    Day%Data%ObsPack_Species => State_Diag%ObsPack_Species
+    NULLIFY( State_Diag%ObsPack_Species )
+    CALL MOVE_ALLOC( State_Diag%ObsPack_Samp_Secs, Day%Data%ObsPack_Samp_Secs )
+    Day%Next => Pending
+    Pending => Day
+  END SUBROUTINE Retain_Day_14CO
+!EOC
+!------------------------------------------------------------------------------
+!                  GEOS-Chem Global Chemical Transport Model                  !
+!------------------------------------------------------------------------------
+!BOP
+!
+! !IROUTINE: ObsPack_14CO_Read_Input
+!
+! !DESCRIPTION: Subroutine OBSPACK\_READ\_INPUT allocates space
+!  for variables in the input file, and reads those data into the
+!  module arrays.
+!\\
+!\\
+! !INTERFACE:
+!
+  SUBROUTINE ObsPack_14CO_Read_Input( Input_Opt, State_Diag, Day_Start, RC )
+!
+! !USES:
+!
+    USE CharPak_Mod,            ONLY : CStrip
+    USE ErrCode_Mod
+    USE File_Mod,               ONLY : File_Exists
+    USE Input_Opt_Mod,          ONLY : OptInput
+    USE State_Diag_Mod,         ONLY : DgnState
+    USE m_netcdf_io_open,       ONLY : Ncop_Rd
+    USE m_netcdf_io_get_dimlen, ONLY : Ncget_Dimlen
+    USE m_netcdf_io_read
+    USE m_netcdf_io_close,      ONLY : Nccl
+    USE m_netcdf_io_checks,     ONLY : NcDoes_Var_Exist
+!
+! !INPUT PARAMETERS:
+!
+    TYPE(OptInput), INTENT(IN)    :: Input_Opt   ! Input Options object
+    REAL(f8), INTENT(IN) :: Day_Start
+!
+! !OUTPUT PARAMETERS:
+!
+    TYPE(DgnState), INTENT(INOUT) :: State_Diag  ! Diagnostics State object
+!
+! !OUTPUT PARAMETERS:
+!
+    INTEGER,        INTENT(OUT)   :: RC          ! Success or failure?
+!
+! !REMARKS:
+!  We read in all data available in the input file,
+!  but it is possible that there are observations that
+!  fall outside the IVALb-IVALe time period.
+!
+!  NOTE: Starting in ObsPack v6, "time_components" indicates the start-time
+!  of the sampling interval, not the center time.  For the center time, we
+!  need to read the "time" variable.  The "time" variable represents the
+!  center of the averaging window in all OBSPACK data versions.  Therefore,
+!  we need to skip reading the "time_components" netCDF variable, and
+!  we don't need to allocate the "central_time" work array.  Changes to the
+!  code will be commented out with "%%% FIX FOR OBSPACK V6 DATA" tags.
+!     -- Andy Jacobson and Bob Yantosca (26 Feb 2021)
+!
+! !REVISION HISTORY:
+!  05 Jun 2015 - A. Jacobson - first version
+!  See https://github.com/geoschem/geos-chem for complete history
+!EOP
+!------------------------------------------------------------------------------
+!BOC
+!
+! !LOCAL VARIABLES:
+!
+    ! Scalars
+    INTEGER              :: fId,        vId
+    INTEGER              :: N,          nObs
+    INTEGER              :: nSpecies, Status, Id_Type, Id_Rank, Id_Dims(NF_MAX_VAR_DIMS)
+
+    ! Arrays
+    INTEGER, ALLOCATABLE :: strategy(:), time_start(:)
+    INTEGER, ALLOCATABLE :: time_end(:)
+    INTEGER              :: st1d(1),    ct1d(1)
+
+    ! Strings
+    CHARACTER(LEN=30 )   :: varName
+    CHARACTER(LEN=512)   :: ErrMsg
+    CHARACTER(LEN=255)   :: ThisLoc
+
+    !=======================================================================
+    ! ObsPack_14CO_Read_Input begins here
+    !=======================================================================
+
+    ! Initialize
+    RC                = GC_SUCCESS
+    ErrMsg            = ''
+    ThisLoc           = &
+     ' -> at ObsPack_14CO_Read_Input (in module ObsPack/obspack_mod.F90)'
+
+    !=======================================================================
+    ! Exit if we are not on the root core
+    !
+    ! Or for MPI (e.g. WRF-GC), gather inforamation here from all cores
+    !=======================================================================
+    IF ( .not. Input_Opt%amIRoot ) RETURN
+
+    !=======================================================================
+    ! Get the number of observations in the input netCDF file
+    !=======================================================================
+
+    ! If the file exists, open it.  Save the file ID to State_Diag.
+    CALL Ncop_Rd( fId, State_Diag%ObsPack_InFile )
+    State_Diag%ObsPack_fId = fId
+
+    Status = NF_INQ_DIMID(fId, 'obs', vId)
+    IF ( Status /= NF_NOERR ) THEN
+       ErrMsg = '14CO ObsPack requires an obs dimension'
+       GOTO 900
+    ENDIF
+    CALL Ncget_Dimlen(fId, 'obs', nObs)
+    IF ( nObs == 0 ) THEN
+       CALL NcCl( fId )
+       State_Diag%Do_ObsPack = .FALSE.
+       RETURN
+    ENDIF
+    ALLOCATE(strategy(nObs), STAT=RC)
+    CALL GC_CheckVar( 'CT_sampling_strategy', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    IF ( .NOT. NcDoes_Var_Exist(fId, 'CT_sampling_strategy') ) THEN
+       ErrMsg = '14CO ObsPack requires CT_sampling_strategy = 5'
+       GOTO 900
+    ENDIF
+    CALL NcRd(strategy, fId, 'CT_sampling_strategy', [1], [nObs])
+    IF ( ANY(strategy /= Duration_Weighted) ) THEN
+       ErrMsg = '14CO ObsPack only supports CT_sampling_strategy = 5'
+       GOTO 900
+    ENDIF
+    State_Diag%ObsPack_nObs = nObs
+    ALLOCATE(State_Diag%ObsPack_Samp_Secs(nObs), STAT=RC)
+    CALL GC_CheckVar( 'ObsPack_Samp_Secs', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_Samp_Secs = 0.0_f8
+
+    ALLOCATE( State_Diag%ObsPack_14CO_Id( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'State_Diag%ObsPack_14CO_Id', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_14CO_Id = -1
+
+    ALLOCATE( State_Diag%ObsPack_nSamples( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'State_Diag%ObsPack_nSamples', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_nSamples = 0
+
+    ALLOCATE( State_Diag%ObsPack_Latitude( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'State_Diag%ObsPack_Latitude', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_Latitude = 0.0_f4
+
+    ALLOCATE( State_Diag%ObsPack_Longitude( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'State_Diag%ObsPack_Longitude', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_Longitude = 0.0_f4
+
+    ALLOCATE( State_Diag%ObsPack_Altitude( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'State_Diag%ObsPack_Altitude', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_Altitude = 0.0_f4
+
+    ALLOCATE( State_Diag%ObsPack_Ival_Start( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'State_Diag%ObsPack_Ival_Start', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_Ival_Start = 0.0_f8
+
+    ALLOCATE( State_Diag%ObsPack_Ival_End( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'State_Diag%ObsPack_Ival_End', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_Ival_End = 0.0_f8
+
+    ALLOCATE( State_Diag%ObsPack_U( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'State_Diag%ObsPack_U', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_U = 0.0_f4
+
+    ALLOCATE( State_Diag%ObsPack_V( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'State_Diag%ObsPack_V', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_V = 0.0_f4
+
+    ALLOCATE( State_Diag%ObsPack_BLH( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'State_Diag%ObsPack_BLH', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_BLH = 0.0_f4
+
+    ALLOCATE( State_Diag%ObsPack_Q( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'State_Diag%ObsPack_Q', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_Q = 0.0_f4
+
+    ALLOCATE( State_Diag%ObsPack_P( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'State_Diag%ObsPack_P', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_P = 0.0_f4
+
+    ALLOCATE( State_Diag%ObsPack_T( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'State_Diag%ObsPack_T', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_T = 0.0_f4
+
+    nSpecies = State_Diag%ObsPack_nSpecies
+    ALLOCATE( State_Diag%ObsPack_Species( nObs, nSpecies ), STAT=RC )
+    CALL GC_CheckVar( 'State_Diag%ObsPack_nSpecies', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    State_Diag%ObsPack_Species = 0.0_f4
+
+    !=======================================================================
+    ! Read input information from the netCDF file:
+    !=======================================================================
+
+    !----------------------------
+    ! Read coordinate arrays
+    !----------------------------
+    st1d = (/ 1    /)
+    ct1d = (/ nobs /)
+
+    varName = 'latitude'
+    CALL NcRd( State_Diag%ObsPack_Latitude,  fId, TRIM(varName), st1d, ct1d )
+
+    varName = 'longitude'
+    CALL NcRd( State_Diag%ObsPack_Longitude, fId, TRIM(varName), st1d, ct1d )
+
+    varName = 'altitude'
+    CALL NcRd( State_Diag%ObsPack_Altitude,  fId, TRIM(varName), st1d, ct1d )
+
+    Status = NF_INQ_VARID(fId, 'obspack_id', vId)
+    IF ( Status == NF_NOERR ) Status = NF_INQ_VAR(fId, vId, varName, Id_Type, Id_Rank, Id_Dims, N)
+    IF ( Status /= NF_NOERR ) THEN
+       ErrMsg = 'Cannot read ObsPack obspack_id metadata'
+       GOTO 900
+    ENDIF
+    IF ( (Id_Type /= NF_BYTE .AND. Id_Type /= NF_SHORT .AND. Id_Type /= NF_INT) .OR. Id_Rank /= 1 ) THEN
+       ErrMsg = '14CO ObsPack requires one-dimensional integer obspack_id'
+       GOTO 900
+    ENDIF
+    CALL NcRd(State_Diag%ObsPack_14CO_Id, fId, 'obspack_id', st1d, ct1d)
+
+    IF ( .NOT. NcDoes_Var_Exist(fId, 'time_start') .OR. .NOT. NcDoes_Var_Exist(fId, 'time_end') ) THEN
+       ErrMsg = '14CO ObsPack requires time_start and time_end'
+       GOTO 900
+    ENDIF
+    ALLOCATE(time_start(nObs), time_end(nObs))
+    CALL NcRd(time_start, fId, 'time_start', st1d, ct1d)
+    CALL NcRd(time_end, fId, 'time_end', st1d, ct1d)
+    IF ( ANY(time_start < Day_Start .OR. time_start >= Day_Start+86400.0_f8 .OR. time_end < time_start) ) THEN
+       ErrMsg = '14CO ObsPack requires time_start on the file UTC date and time_end >= time_start'
+       GOTO 900
+    ENDIF
+    CALL NcCl(fId)
+
+    !=======================================================================
+    ! Fill sampling window start and end times
+    !=======================================================================
+    DO N = 1, nObs
+
+       !-----------------------
+       ! Test for valid data
+       !-----------------------
+       IF ( State_Diag%ObsPack_Longitude(N) <   - 180.0_f4 .or.              &
+            State_Diag%ObsPack_Longitude(N) >     180.0_f4 .or.              &
+            State_Diag%ObsPack_Latitude(N)  <     -90.0_f4 .or.              &
+            State_Diag%ObsPack_Latitude(N)  >      90.0_f4 .or.              &
+            State_Diag%ObsPack_Altitude(N)  <   -1000.0_f4 .or.              &
+            State_Diag%ObsPack_Altitude(N)  >  200000.0_f4 ) THEN
+
+          ! Write an error message if the data is bad
+          ErrMsg = '"WARNING!  Bad coordinates on obs with ObsPack_id: '
+
+          WRITE (6,'("  -  lon ",f12.4,", lat ",f12.4,", alt ",f12.4,".")')              &
+             State_Diag%ObsPack_Longitude(N),                                &
+             State_Diag%ObsPack_Latitude(N),                                 &
+             State_Diag%ObsPack_Altitude(N)
+
+          RC = GC_FAILURE
+          CALL GC_Error( 'Invalid location for 14CO ObsPack observation', RC, ThisLoc )
+          RETURN
+       ENDIF
+
+       State_Diag%ObsPack_Ival_Start(N) = time_start(N)
+       State_Diag%ObsPack_Ival_End(N) = time_end(N)
+    ENDDO
+    RETURN
+
+900 CALL NcCl(fId)
+    RC = GC_FAILURE
+    CALL GC_Error(TRIM(ErrMsg)//' in '//TRIM(State_Diag%ObsPack_InFile), RC, ThisLoc)
+
+  END SUBROUTINE ObsPack_14CO_Read_Input
+!EOC
+!------------------------------------------------------------------------------
+!                  GEOS-Chem Global Chemical Transport Model                  !
+!------------------------------------------------------------------------------
+!BOP
+!
+! !IROUTINE: ObsPack_14CO_Cleanup
+!
+! !DESCRIPTION: Subroutine ObsPack\_CLEANUP deallocates all ObsPack
+!  fields of State_Diag.
+!\\
+!\\
+! !INTERFACE:
+!
+  SUBROUTINE ObsPack_14CO_Cleanup( Input_Opt, State_Diag, RC )
+!
+! !USES:
+!
+   USE ErrCode_Mod
+   USE Input_Opt_Mod,  ONLY : OptInput
+   USE State_Diag_Mod, ONLY : DgnState
+!
+! !INPUT PARAMETERS:
+!
+    TYPE(OptInput), INTENT(IN)    :: Input_Opt   ! Input Options object
+!
+! !INPUT/OUTPUT PARAMETERS:
+!
+    TYPE(DgnState), INTENT(INOUT) :: State_Diag  ! Diagnostics State object
+!
+! !OUTPUT PARAMETERS:
+!
+    INTEGER,         INTENT(OUT)  :: RC          ! Success or failure?
+!
+! !REVISION HISTORY:
+!  05 Jun 2015 - A. Jacobson - first version
+!  05 Dec 2018 - R. Yantosca - Implemented into GEOS-Chem standard code
+!  See https://github.com/geoschem/geos-chem for complete history
+!EOP
+!------------------------------------------------------------------------------
+!BOC
+
+    ! Assume success
+    RC = GC_SUCCESS
+    IF ( ALLOCATED(State_Diag%ObsPack_Samp_Secs) ) DEALLOCATE(State_Diag%ObsPack_Samp_Secs)
+
+    !=======================================================================
+    ! Deallocate ObsPack variables
+    !=======================================================================
+    IF ( ASSOCIATED( State_Diag%ObsPack_14CO_Id ) ) THEN
+       DEALLOCATE( State_Diag%ObsPack_14CO_Id, STAT=RC )
+       CALL GC_CheckVar( 'State_Diag%ObsPack_14CO_Id', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       State_Diag%ObsPack_14CO_Id => NULL()
+    ENDIF
+
+    IF ( ASSOCIATED( State_Diag%ObsPack_nSamples ) ) THEN
+       DEALLOCATE( State_Diag%ObsPack_nSamples, STAT=RC )
+       CALL GC_CheckVar( 'State_Diag%ObsPack_nSamples', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       State_Diag%ObsPack_nSamples => NULL()
+    ENDIF
+
+    IF ( ASSOCIATED( State_Diag%ObsPack_Latitude ) ) THEN
+       DEALLOCATE( State_Diag%ObsPack_Latitude, STAT=RC )
+       CALL GC_CheckVar( 'State_Diag%ObsPack_Latitude', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       State_Diag%ObsPack_Latitude => NULL()
+    ENDIF
+
+    IF ( ASSOCIATED( State_Diag%ObsPack_Longitude ) ) THEN
+       DEALLOCATE( State_Diag%ObsPack_Longitude, STAT=RC )
+       CALL GC_CheckVar( 'State_Diag%ObsPack_Longitude', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       State_Diag%ObsPack_Longitude => NULL()
+    ENDIF
+
+    IF ( ASSOCIATED( State_Diag%ObsPack_Altitude ) ) THEN
+       DEALLOCATE( State_Diag%ObsPack_Altitude, STAT=RC )
+       CALL GC_CheckVar( 'State_Diag%ObsPack_Altitude', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       State_Diag%ObsPack_Altitude => NULL()
+    ENDIF
+
+    IF ( ASSOCIATED( State_Diag%ObsPack_Ival_Start ) ) THEN
+       DEALLOCATE( State_Diag%ObsPack_Ival_Start, STAT=RC )
+       CALL GC_CheckVar( 'State_Diag%ObsPack_Ival_Start', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       State_Diag%ObsPack_Ival_Start => NULL()
+    ENDIF
+
+    IF ( ASSOCIATED( State_Diag%ObsPack_Ival_End ) ) THEN
+       DEALLOCATE( State_Diag%ObsPack_Ival_End, STAT=RC )
+       CALL GC_CheckVar( 'State_Diag%ObsPack_Ival_End', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       State_Diag%ObsPack_Ival_End => NULL()
+    ENDIF
+
+    IF ( ASSOCIATED( State_Diag%ObsPack_U ) ) THEN
+       DEALLOCATE( State_Diag%ObsPack_U, STAT=RC )
+       CALL GC_CheckVar( 'State_Diag%ObsPack_U', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       State_Diag%ObsPack_U => NULL()
+    ENDIF
+
+    IF ( ASSOCIATED( State_Diag%ObsPack_V ) ) THEN
+       DEALLOCATE( State_Diag%ObsPack_V, STAT=RC )
+       CALL GC_CheckVar( 'State_Diag%ObsPack_V', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       State_Diag%ObsPack_V => NULL()
+    ENDIF
+
+    IF ( ASSOCIATED( State_Diag%ObsPack_BLH ) ) THEN
+       DEALLOCATE( State_Diag%ObsPack_BLH, STAT=RC )
+       CALL GC_CheckVar( 'State_Diag%ObsPack_BLH', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       State_Diag%ObsPack_BLH => NULL()
+    ENDIF
+
+    IF ( ASSOCIATED( State_Diag%ObsPack_Q ) ) THEN
+       DEALLOCATE( State_Diag%ObsPack_Q, STAT=RC )
+       CALL GC_CheckVar( 'State_Diag%ObsPack_Q', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       State_Diag%ObsPack_Q => NULL()
+    ENDIF
+
+    IF ( ASSOCIATED( State_Diag%ObsPack_P ) ) THEN
+       DEALLOCATE( State_Diag%ObsPack_P, STAT=RC )
+       CALL GC_CheckVar( 'State_Diag%ObsPack_P', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       State_Diag%ObsPack_P => NULL()
+    ENDIF
+
+    IF ( ASSOCIATED( State_Diag%ObsPack_T ) ) THEN
+       DEALLOCATE( State_Diag%ObsPack_T, STAT=RC )
+       CALL GC_CheckVar( 'State_Diag%ObsPack_T', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       State_Diag%ObsPack_T => NULL()
+    ENDIF
+
+    IF ( ASSOCIATED( State_Diag%ObsPack_Species ) ) THEN
+       DEALLOCATE( State_Diag%ObsPack_Species, STAT=RC )
+       CALL GC_CheckVar( 'State_Diag%ObsPack_Species', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       State_Diag%ObsPack_Species => NULL()
+    ENDIF
+
+  END SUBROUTINE ObsPack_14CO_Cleanup
+!EOC
+!------------------------------------------------------------------------------
+!BOP
+!
+! !IROUTINE: ObsPack_14CO_Write_Output
+!
+! !DESCRIPTION: Writes the current day and flushes pending observation batches
+!  at the end of the simulation.
+!\\
+!\\
+! !INTERFACE:
+!
+  SUBROUTINE ObsPack_14CO_Write_Output( Input_Opt, State_Diag, RC )
+!
+! !USES:
+!
+    USE Input_Opt_Mod, ONLY : OptInput
+    USE ErrCode_Mod
+!
+! !INPUT PARAMETERS:
+!
+    TYPE(OptInput), INTENT(IN) :: Input_Opt           ! Input options
+!
+! !INPUT/OUTPUT PARAMETERS:
+!
+    TYPE(DgnState), INTENT(INOUT) :: State_Diag       ! Diagnostic state
+!
+! !OUTPUT PARAMETERS:
+!
+    INTEGER, INTENT(OUT) :: RC                        ! Success or failure?
+!
+!EOP
+!------------------------------------------------------------------------------
+!BOC
+    TYPE(Pending_Day), POINTER :: Day
+
+    RC = GC_SUCCESS
+    IF ( ASSOCIATED(State_Diag%ObsPack_14CO_Id) ) THEN
+       CALL Write_Day_14CO( Input_Opt, State_Diag, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+    ENDIF
+    DO WHILE ( ASSOCIATED(Pending) )
+       Day => Pending
+       CALL Write_Day_14CO( Input_Opt, Day%Data, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       Pending => Day%Next
+       DEALLOCATE(Day)
+    ENDDO
+  END SUBROUTINE ObsPack_14CO_Write_Output
+!EOC
+
+!------------------------------------------------------------------------------
+!BOP
+!
+! !IROUTINE: Write_Day_14CO
+!
+! !DESCRIPTION: Writes one 14CO ObsPack output file with its observation
+!  identifiers and sampling diagnostics.
+!\\
+!\\
+! !INTERFACE:
+!
+  SUBROUTINE Write_Day_14CO( Input_Opt, State_Diag, RC )
+!
+! !USES:
+!
+    USE ErrCode_Mod
+    USE Input_Opt_Mod,  ONLY : OptInput
+    USE State_Diag_Mod, ONLY : DgnState
+    USE Time_Mod,       ONLY : Get_NHMSb
+    USE Time_Mod,       ONLY : Get_NHMSe
+    USE Time_Mod,       ONLY : Get_NYMDb
+    USE Time_Mod,       ONLY : Get_NYMDe
+    USE Time_Mod,       ONLY : System_Timestamp
+    USE Time_Mod,       ONLY : Ymd_Extract
+    ! NetCDF modules
+    USE m_netcdf_io_define
+    USE m_netcdf_io_create
+    USE m_netcdf_io_write
+    USE m_netcdf_io_close
+!
+! !INPUT PARAMETERS:
+!
+    TYPE(OptInput), INTENT(IN)    :: Input_Opt   ! Input Options object
+!
+! !INPUT/OUTPUT PARAMETERS:
+!
+    TYPE(DgnState), INTENT(INOUT) :: State_Diag  ! Diagnostic State object
+!
+! !OUTPUT PARAMETERS:
+!
+    INTEGER,        INTENT(OUT)   :: RC          ! Success or failure?
+!
+!EOP
+!------------------------------------------------------------------------------
+!BOC
+! !LOCAL VARIABLES
+!
+    ! Scalars
+    INTEGER               :: fId,        nObs,       nSpecies
+    INTEGER               :: ymd,        hms,        omode
+    INTEGER               :: yr,         mo,         da
+    INTEGER               :: hr,         mn,         sc
+    INTEGER               :: vid,        nSamples
+    REAL(f8)              :: Seconds
+    INTEGER               :: N,          S
+    INTEGER               :: dId_obs,    dId_spec
+    INTEGER               :: dId_obslen, dId_speclen
+
+    ! Arrays
+    INTEGER               :: st1d(1),    ct1d(1),    dims_1d(1)
+    INTEGER,  ALLOCATABLE :: aveStart(:)
+    INTEGER,  ALLOCATABLE :: aveEnd(:)
+    REAL(f8), ALLOCATABLE :: aveTime(:)
+
+    ! Pointers
+    REAL(f4), POINTER     :: ptr1d(:)
+
+    ! Strings
+    CHARACTER(LEN=16)     :: stamp
+    CHARACTER(LEN=31)     :: varName
+    CHARACTER(LEN=255)    :: attVal
+    CHARACTER(LEN=255)    :: ThisLoc
+    CHARACTER(LEN=512)    :: ErrMsg
+
+    !=======================================================================
+    ! Write_Day_14CO begins here!
+    !=======================================================================
+
+    ! Initialize
+    RC       =  GC_SUCCESS
+    ErrMsg   = ''
+    ThisLoc  = ' -> at Write_Day_14CO (in module Obspack/obspack_mod.F90)'
+    fId      = 0
+    vId      = 0
+    ptr1d    => NULL()
+
+    ! Exit if no ObsPack observations are found
+    nObs = State_Diag%ObsPack_nObs
+    IF ( nObs == 0 ) RETURN
+
+    ! Number of species to save out per observation
+    nSpecies = State_Diag%ObsPack_nSpecies
+
+    !=======================================================================
+    ! Allocate temporary arrays
+    !=======================================================================
+
+    ! Cast averaging interval start to integer
+    ALLOCATE( aveStart( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'obspack_mod.F90:aveStart', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    aveStart = State_Diag%ObsPack_Ival_Start
+
+    ! Cast averaging interval end to integer
+    ALLOCATE( aveEnd( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'obspack_mod.F90:aveEnd', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    aveEnd   = State_Diag%ObsPack_Ival_End
+
+    ! Compute averaging interval
+    ALLOCATE( aveTime( nObs ), STAT=RC )
+    CALL GC_CheckVar( 'obspack_mod.F90:aveTime', 0, RC )
+    IF ( RC /= GC_SUCCESS ) RETURN
+    aveTime = State_Diag%ObsPack_Ival_End - State_Diag%ObsPack_Ival_Start
+
+    !=======================================================================
+    ! Compute averages
+    !=======================================================================
+    !!$OMP PARALLEL DO               &
+    !!$OMP DEFAULT( SHARED         ) &
+    !!$OMP PRIVATE( N, S, nSamples )
+    DO N = 1, nObs
+
+       ! Number of GEOS-Chem samples for each observation
+       nSamples = State_Diag%ObsPack_nSamples(N)
+
+       ! Compute averages of all GEOS-Chem samples for each observation
+       ! Only compute averages if there are samples
+       IF ( nSamples > 0 ) THEN
+          Seconds = State_Diag%ObsPack_Samp_Secs(N)
+          IF ( Seconds == 0.0_f8 ) Seconds = 1.0_f8 ! Instantaneous observation
+          State_Diag%ObsPack_U(N)   = State_Diag%ObsPack_U(N) / Seconds
+          State_Diag%ObsPack_V(N)   = State_Diag%ObsPack_V(N) / Seconds
+          State_Diag%ObsPack_BLH(N) = State_Diag%ObsPack_BLH(N) / Seconds
+          State_Diag%ObsPack_Q(N)   = State_Diag%ObsPack_Q(N) / Seconds
+          State_Diag%ObsPack_T(N)   = State_Diag%ObsPack_T(N) / Seconds
+          State_Diag%ObsPack_P(N)   = State_Diag%ObsPack_P(N) / Seconds
+          State_Diag%ObsPack_Species(N,:) = State_Diag%ObsPack_Species(N,:) / Seconds
+       ENDIF
+    ENDDO
+    !!$OMP END PARALLEL DO
+
+    !=======================================================================
+    ! Open netCDF file for output
+    !=======================================================================
+
+    ! Print info
+    IF ( Input_Opt%amIRoot ) THEN
+       WRITE( 6, 100 ) TRIM( State_Diag%ObsPack_OutFile )
+100    FORMAT( '     - OBSPACK: Writing file ', a )
+    ENDIF
+
+    ! Create netCDF file and save the file ID in State_Diag
+    CALL NcCr_Wr( fId, State_Diag%ObsPack_OutFile, WRITE_NC4=.TRUE. )
+    State_Diag%ObsPack_fId = fId
+
+    ! Trap potential errors
+    IF ( State_Diag%ObsPack_fId < 0 ) THEN
+       ErrMsg = 'Invalid netCDF file Id!'
+       CALL GC_Error( ErrMsg, RC, ThisLoc )
+       RETURN
+    ENDIF
+
+    ! Turn filling off
+    CALL NcSetFill( fId, NF_NOFILL, omode )
+
+    !=======================================================================
+    ! Define dimensions of netCDF variables
+    !=======================================================================
+
+    ! Number of observations
+    varName = 'obs'
+    CALL NcDef_Dimension( fId, TRIM(varName), NF_UNLIMITED,  dId_obs     )
+
+    ! Number of species
+    varName = 'species'
+    CALL NcDef_Dimension( fId, TRIM(varName), nSpecies,      dId_spec    )
+
+    ! Character length of ObsPack Id strings
+    varName = 'char_len_obs'
+    CALL NcDef_Dimension( fId, TRIM(varName), CHAR_LEN_OBS, dId_obslen )
+
+    !=======================================================================
+    ! Set global attributes
+    !=======================================================================
+
+    ! History
+    stamp   = SYSTEM_TIMESTAMP()
+    attVal = 'GEOS-Chem simulation at ' // stamp
+    CALL NcDef_Glob_Attributes( fId, 'history', TRIM(attVal) )
+
+    ! Conventions
+    CALL NcDef_Glob_Attributes( fId, 'conventions', 'CF-1.4'  )
+
+    ! Reference
+    attVal= 'www.geos-chem.org; wiki.geos-chem.org'
+    CALL NcDef_Glob_Attributes( fId, 'references', TRIM(attVal)  )
+
+    ! Model start date
+    ymd = GET_NYMDb()
+    hms = GET_NHMSb()
+    CALL Ymd_Extract( ymd, yr, mo, da )
+    CALL Ymd_Extract( hms, hr, mn, sc )
+    WRITE( attVal, 150 ) yr, mo, da, hr, mn, sc
+150 FORMAT( i4.4,"/",i2.2,"/",i2.2," ",i2.2,":",i2.2,":",i2.2, " UTC" )
+    CALL NcDef_Glob_Attributes( fId, 'model_start_date',  TRIM(attVal) )
+
+    ! Model end date
+    ymd = GET_NYMDe()
+    hms = GET_NHMSe()
+    CALL Ymd_Extract( ymd, yr, mo, da )
+    CALL Ymd_Extract( hms, hr, mn, sc )
+    WRITE( attVal, 150 ) yr,mo,da,hr,mn,sc
+    CALL NcDef_Glob_Attributes( fId, 'model_end_date', TRIM(attVal) )
+
+    !=======================================================================
+    ! Define variables and attributes
+    ! NOTE: Dimension order is row-major (i.e. the reverse of Fortran)
+    !=======================================================================
+
+    ! Dimension arrays
+    dims_1d = (/             dId_obs /)
+
+    ! ID
+    varName = 'obspack_id'
+    CALL NcDef_Variable( fId, TRIM(varName), NF_INT, 1, dims_1d, vId )
+    CALL NcDef_Var_Attributes( fId, vId, 'long_name', 'obspack_id'          )
+    CALL NcDef_Var_Attributes( fId, vId, 'units',     '1'                   )
+
+
+    ! # of samples
+    varName = 'nsamples'
+    CALL NcDef_Variable( fId, TRIM(varName), NF_INT, 1, dims_1d, vId        )
+    attVal = 'no. of model samples'
+    CALL NcDef_Var_Attributes( fId, vId, 'long_name', TRIM(attVal)          )
+    CALL NcDef_Var_Attributes( fId, vId, 'units',     '1'                   )
+    attVal = 'Number of discrete model samples in average'
+    CALL NcDef_Var_Attributes( fId, vId, 'comment',   TRIM(attVal)          )
+
+    IF ( ALLOCATED(State_Diag%ObsPack_Samp_Secs) ) THEN
+       CALL NcDef_Variable( fId, 'sampled_duration', NF_DOUBLE, 1, dims_1d, vId )
+       CALL NcDef_Var_Attributes( fId, vId, 'units', 'seconds' )
+       CALL NcDef_Var_Attributes( fId, vId, 'long_name', 'Measurement duration covered by model samples' )
+       CALL NcDef_Var_Attributes( fId, vId, 'comment', '-1 for legacy sampling rows' )
+    ENDIF
+
+    ! Averaging interval
+    varName =  'averaging_interval'
+    CALL NcDef_Variable( fId, TRIM(varName), NF_INT, 1, dims_1d, vId        )
+    attVal = 'Amount of model time over which this observation is averaged'
+    CALL NcDef_Var_Attributes( fId, vId, 'long_name', TRIM(attVal)          )
+    CALL NcDef_Var_Attributes( fId, vId, 'units',     'seconds'             )
+
+    ! Averaging interval start time
+    varName = 'averaging_interval_start'
+    CALL NcDef_Variable( fId, TRIM(varName), NF_INT, 1, dims_1d, vId        )
+    attVal = 'Start of averaging interval'
+    CALL NcDef_Var_Attributes( fId, vId, 'long_name', TRIM(attVal)          )
+    attVal = 'seconds since 1970-01-01 00:00:00 UTC'
+    CALL NcDef_Var_Attributes( fId, vId, 'units',     TRIM(attVal)          )
+    CALL NcDef_Var_Attributes( fId, vId, 'calendar',  'standard'            )
+
+    ! Averaging interval end time
+    varName = 'averaging_interval_end'
+    CALL NcDef_Variable( fId, TRIM(varName), NF_INT, 1, dims_1d, vId        )
+    attVal = 'End of averaging interval'
+    CALL NcDef_Var_Attributes( fId, vId, 'long_name', TRIM(attVal)          )
+    attVal = 'seconds since 1970-01-01 00:00:00 UTC'
+    CALL NcDef_Var_Attributes( fId, vId, 'units',     TRIM(attVal)          )
+    CALL NcDef_Var_Attributes( fId, vId, 'calendar',  'standard'            )
+
+    ! Longitude
+    CALL NcDef_Variable( fId, 'lon', NF_FLOAT, 1, dims_1d, vId              )
+    CALL NcDef_Var_Attributes( fId, vId, 'long_name', 'longitude'           )
+    CALL NcDef_Var_Attributes( fId, vId, 'units',     'degrees_east'        )
+
+    ! Latitude
+    CALL NcDef_Variable( fId, 'lat', NF_FLOAT, 1, dims_1d, vId              )
+    CALL NcDef_Var_Attributes( fId, vId, 'long_name', 'latitude'            )
+    CALL NcDef_Var_Attributes( fId, vId, 'units',     'degrees_north'       )
+
+!    ! Altitude
+!    CALL NcDef_Variable( fId, 'height', NF_FLOAT, 1, dims_1d, vId           )
+!    CALL NcDef_Var_Attributes( fId, vId, 'long_name', 'longitude'           )
+!    CALL NcDef_Var_Attributes( fId, vId, 'units',     'degrees_east'        )
+
+    ! U-wind
+    CALL NcDef_Variable( fId, 'u', NF_FLOAT, 1, dims_1d, vId                )
+    attVal = 'Zonal component of wind'
+    CALL NcDef_Var_Attributes( fId, vId, 'long_name', TRIM(attVal)          )
+    CALL NcDef_Var_Attributes( fId, vId, 'units',     'm s^-1'              )
+
+    ! V-wind
+    CALL NcDef_Variable( fId, 'v', NF_FLOAT, 1, dims_1d, vId                )
+    attVal = 'Meridional component of wind'
+    CALL NcDef_Var_Attributes( fId, vId, 'long_name', TRIM(attVal)          )
+    CALL NcDef_Var_Attributes( fId, vId, 'units',     'm s^-1'              )
+
+    ! Boundary layer height
+    CALL NcDef_Variable( fId, 'blh', NF_FLOAT, 1, dims_1d, vId              )
+    attVal = 'Boundary layer height'
+    CALL NcDef_Var_Attributes( fId, vId, 'long_name', TRIM(attVal)          )
+    CALL NcDef_Var_Attributes( fId, vId, 'units',     'm'                   )
+
+    ! Specific humidity
+    CALL NcDef_Variable( fId, 'q', NF_FLOAT, 1, dims_1d, vId                )
+    attVal = 'mass_fraction_of_water_inair'
+    CALL NcDef_Var_Attributes( fId, vId, 'long_name', TRIM(attVal)          )
+    attVal = 'g water (kg air)^-1'
+    CALL NcDef_Var_Attributes( fId, vId, 'units',     TRIM(attVal)          )
+
+    ! Pressure
+    CALL NcDef_Variable( fId, 'pressure', NF_FLOAT, 1, dims_1d, vId         )
+    CALL NcDef_Var_Attributes( fId, vId, 'long_name', 'pressure'            )
+    CALL NcDef_Var_Attributes( fId, vId, 'units',     'hPa'                 )
+
+    ! Temperature
+    CALL NcDef_Variable( fId, 'temperature', NF_FLOAT, 1, dims_1d, vId      )
+    CALL NcDef_Var_Attributes( fId, vId, 'long_name', 'temperature'         )
+    CALL NcDef_Var_Attributes( fId, vId, 'units',     'K'                   )
+
+    ! Species concentration
+    DO S = 1, State_Diag%ObsPack_nSpecies
+       varName  = State_Diag%ObsPack_Species_Name(S)
+       attVal = State_Diag%ObsPack_Species_LName(S)
+       CALL NcDef_Variable( fId, TRIM(varName), NF_FLOAT, 1, dims_1d, vId   )
+       CALL NcDef_Var_Attributes( fId, vId, 'long_name', TRIM(attVal)       )
+       CALL NcDef_Var_Attributes( fId, vId, 'units',     'mol mol-1'        )
+       CALL NcDef_Var_Attributes( fId, vId, '_FillValue', -1e34             )
+
+    ENDDO
+
+    ! End the definition section
+    CALL NcEnd_def( fId )
+
+    !---------------------------------------
+    ! Write 1-D variables
+    !---------------------------------------
+    st1d = (/ 1    /)
+    ct1d = (/ nObs /)
+
+    varName = 'obspack_id'
+    CALL NcWr(State_Diag%ObsPack_14CO_Id, fId, TRIM(varName), st1d, ct1d)
+
+    varName = 'nsamples'
+    CALL NcWr( State_Diag%ObsPack_nSamples, fId, TRIM(varName), st1d, ct1d  )
+
+    IF ( ALLOCATED(State_Diag%ObsPack_Samp_Secs) ) THEN
+       CALL NcWr( State_Diag%ObsPack_Samp_Secs, fId, 'sampled_duration', st1d, ct1d )
+    ENDIF
+
+    varname = 'averaging_interval'
+    CALL NcWr( aveTime,                     fId, TRIM(varName), st1d, ct1d  )
+
+    varname = 'averaging_interval_start'
+    CALL NcWr( aveStart,                    fId, TRIM(varName), st1d, ct1d  )
+
+    varname = 'averaging_interval_end'
+    CALL NcWr( aveEnd,                      fId, TRIM(varName), st1d, ct1d  )
+
+    varName = 'lon'
+    CALL NcWr( State_Diag%ObsPack_Longitude,fId, TRIM(varName), st1d, ct1d  )
+
+    varName = 'lat'
+    CALL NcWr( State_Diag%ObsPack_Latitude, fId, TRIM(varName), st1d, ct1d  )
+
+    varName = 'u'
+    CALL NcWr( State_Diag%ObsPack_U,        fId, TRIM(varName), st1d, ct1d  )
+
+    varName = 'v'
+    CALL NcWr( State_Diag%ObsPack_V,        fId, TRIM(varName), st1d, ct1d  )
+
+    varName = 'blh'
+    CALL NcWr( State_Diag%ObsPack_BLH,      fId, TRIM(varName), st1d, ct1d  )
+
+    varName = 'q'
+    CALL NcWr( State_Diag%ObsPack_Q,        fId, TRIM(varName), st1d, ct1d  )
+
+    varName = 'pressure'
+    CALL NcWr( State_Diag%ObsPack_P,        fId, TRIM(varName), st1d, ct1d  )
+
+    varName = 'temperature'
+    CALL NcWr( State_Diag%ObsPack_T,        fId, TRIM(varName), st1d, ct1d  )
+
+    !---------------------------------------
+    ! Write species concentrations
+    !---------------------------------------
+    DO S = 1, State_Diag%ObsPack_nSpecies
+       varName =  State_Diag%ObsPack_Species_Name(S)
+       ptr1d   => State_Diag%ObsPack_Species(:,S)
+       CALL NcWr( ptr1d, fId, TRIM(varName), st1d, ct1d  )
+       ptr1d   => NULL()
+    ENDDO
+
+    ! Close the netCDF file
+    CALL NcCl( fId )
+
+    !=======================================================================
+    ! Cleanup and quit
+    !=======================================================================
+    IF ( ALLOCATED( aveStart ) ) THEN
+       DEALLOCATE( aveStart, STAT=RC )
+       CALL GC_CheckVar( 'obspack_mod.F90:aveStart', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+    ENDIF
+
+    IF ( ALLOCATED( aveEnd ) ) THEN
+       DEALLOCATE( aveEnd, STAT=RC )
+       CALL GC_CheckVar( 'obspack_mod.F90:aveEnd', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+    ENDIF
+
+    IF ( ALLOCATED( aveTime ) ) THEN
+       DEALLOCATE( aveTime, STAT=RC )
+       CALL GC_CheckVar( 'obspack_mod.F90:aveTime', 2, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+    ENDIF
+
+    CALL ObsPack_14CO_Cleanup( Input_Opt, State_Diag, RC )
+    IF ( RC /= GC_SUCCESS ) THEN
+       ErrMsg = 'Error encountered in "ObsPack_14CO_Cleanup!"'
+       CALL GC_Error( ErrMsg, RC, ThisLoc )
+       RETURN
+    ENDIF
+
+  END SUBROUTINE Write_Day_14CO
+!EOC
+!------------------------------------------------------------------------------
+!                  GEOS-Chem Global Chemical Transport Model                  !
+!------------------------------------------------------------------------------
+!BOP
+!
+! !IROUTINE: ObsPack_14CO_Sample
+!
+! !DESCRIPTION: Subroutine ObsPack\_Sample performs the model sampling
+!  and saves concentrations to locations corresponding to a flight track.
+!\\
+!\\
+! !INTERFACE:
+!
+  SUBROUTINE ObsPack_14CO_Sample( yyyymmdd,   hhmmss,     Input_Opt, State_Chm, &
+                             State_Diag, State_Grid, State_Met, RC )
+!
+! !USES:
+!
+    USE ErrCode_Mod
+    USE Error_Mod,      ONLY : Debug_Msg
+    USE Input_Opt_Mod,  ONLY : OptInput
+    USE State_Chm_Mod,  ONLY : ChmState
+    USE State_Diag_Mod, ONLY : DgnState
+    USE State_Grid_Mod, ONLY : GrdState
+    USE State_Met_Mod,  ONLY : MetState
+    USE Time_Mod,       ONLY : Ymd_Extract
+    USE UnitConv_Mod,   ONLY : Convert_Spc_Units, MOLES_SPECIES_PER_MOLES_DRY_AIR
+!
+! !INPUT PARAMETERS:
+!
+    INTEGER,        INTENT(IN)    :: yyyymmdd    ! Current date
+    INTEGER,        INTENT(IN)    :: hhmmss      ! Current time
+    TYPE(OptInput), INTENT(IN)    :: Input_Opt   ! Input Options object
+    TYPE(GrdState), INTENT(IN)    :: State_Grid  ! Grid State object
+    TYPE(MetState), INTENT(IN)    :: State_Met   ! Meteorology State object
+!
+! !INPUT/OUTPUT PARAMETERS:
+!
+    TYPE(ChmState), INTENT(INOUT) :: State_Chm   ! Chemistry State object
+    TYPE(DgnState), INTENT(INOUT) :: State_Diag  ! Diagnostics State object
+
+!
+! !OUTPUT PARAMETERS:
+!
+    INTEGER,        INTENT(OUT)   :: RC          ! Success or failure?
+!
+! !REMARKS:
+!
+! !REVISION HISTORY:
+!  08 Jun 2015 - A. Jacobson, A. Schuh - imported from Andrew Schuh's
+!                                        ct_mod.F, itself modified from
+!                                        planeflight_mod.F
+!  03 Mar 2017 - A. Jacobson - Update to v11 (get species in "v/v dry")
+!  See https://github.com/geoschem/geos-chem for complete history
+!EOP
+!------------------------------------------------------------------------------
+!BOC
+!
+! !LOCAL VARIABLES:
+!
+    ! Scalars
+    LOGICAL :: prtLog
+    INTEGER :: Yr, Mo, Da, Hr, Mn, Sc, PriorUnit
+    REAL(f8) :: Current
+    CHARACTER(LEN=255) :: ErrMsg, ThisLoc
+    TYPE(Pending_Day), POINTER :: Day, Previous, Next
+
+    !=================================================================
+    ! ObsPack_14CO_Sample begins here
+    !=================================================================
+
+    ! Initialize
+    RC       =  GC_SUCCESS
+    ErrMsg   = ''
+    ThisLoc  = ' -> at ObsPack_14CO_Sample (in module ObsPack/obspack_mod.F90)'
+    prtLog   = (Input_Opt%amIRoot .and. ( .not. Input_Opt%ObsPack_Quiet ) )
+
+    ! Return if ObsPack sampling is turned off (perhaps
+    ! because there are no data at this time).
+    IF ( .NOT. State_Diag%Do_ObsPack .AND. .NOT. ASSOCIATED(Pending) ) RETURN
+
+    ! Ensure that units of species are "v/v dry", which is dry
+    ! air mole fraction.  Capture the InUnit value, this is
+    ! what the units are prior to this call.  After we sample
+    ! the species, we'll call this again requesting that the
+    ! species are converted back to the InUnit values.
+    CALL Convert_Spc_Units( Input_Opt, State_Chm, State_Grid,  State_Met, &
+                            MOLES_SPECIES_PER_MOLES_DRY_AIR, RC, &
+                            previous_units=PriorUnit )
+
+    ! Trap potential errors
+    IF ( RC /= GC_SUCCESS ) THEN
+       ErrMsg = 'Error encountered in "Convert_Units"!'
+       CALL GC_Error( ErrMsg, RC, ThisLoc )
+       RETURN
+    ENDIF
+
+    !=======================================================================
+    ! Sample the GEOS-CHem data corresponding to this location & time
+    !=======================================================================
+
+    ! Extract date and time into components
+    CALL Ymd_Extract( yyyymmdd, Yr, Mo, Da )
+    CALL Ymd_Extract( hhmmss,   Hr, Mn, Sc )
+
+    ! Compute elapsed seconds since 1970
+    Current = Seconds_Since_1970( Yr, Mo, Da, Hr, Mn, Sc )
+
+    ! Logfile header
+    IF ( prtLog ) THEN
+       WRITE( 6, '(/,a)' ) REPEAT( '=', 79 )
+       WRITE( 6, 100     ) Yr, Mo, Da, Hr, Mn, Sc
+ 100   FORMAT( 'OBSPACK SAMPLING at ', i4,   '/', i2.2, '/', i2.2,           &
+               ' ',                    i2.2, ':', i2.2, ':', i2.2           )
+       WRITE( 6, '(/,a)' ) ' Obs # ID string'
+       WRITE( 6, '(a)'   ) '------ -----------------'
+
+    ENDIF
+
+    IF ( State_Diag%Do_ObsPack ) THEN
+       CALL Accumulate_Samples_14CO( State_Diag, State_Chm, State_Grid, State_Met, &
+                                Current, Input_Opt%TS_DYN, prtLog, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+    ENDIF
+
+    Previous => NULL()
+    Day => Pending
+    DO WHILE ( ASSOCIATED(Day) )
+       Next => Day%Next
+       CALL Accumulate_Samples_14CO( Day%Data, State_Chm, State_Grid, State_Met, &
+                                Current, Input_Opt%TS_DYN, prtLog, RC )
+       IF ( RC /= GC_SUCCESS ) RETURN
+       IF ( Day%Last_End <= Current ) THEN
+          CALL Write_Day_14CO( Input_Opt, Day%Data, RC )
+          IF ( RC /= GC_SUCCESS ) RETURN
+          IF ( ASSOCIATED(Previous) ) THEN
+             Previous%Next => Next
+          ELSE
+             Pending => Next
+          ENDIF
+          DEALLOCATE(Day)
+       ELSE
+          Previous => Day
+       ENDIF
+       Day => Next
+    ENDDO
+
+    ! Logfile footer
+    IF ( prtLog ) THEN
+       WRITE( 6, '(a,/)' ) REPEAT( '=', 79 )
+    ENDIF
+
+    !=======================================================================
+    ! Cleanup and quit
+    !=======================================================================
+
+    ! Return State_Chm%Species(:)%Conc to whatever units they had
+    ! coming into this routine
+    call Convert_Spc_Units( Input_Opt, State_Chm, State_Grid, State_Met, &
+                            PriorUnit, RC )
+
+    ! Trap potential errors
+    IF ( RC /= GC_SUCCESS ) THEN
+       ErrMsg = 'Error encountered in "Convert_Units"!'
+       CALL GC_Error( ErrMsg, RC, ThisLoc )
+       RETURN
+    ENDIF
+
+  END SUBROUTINE ObsPack_14CO_Sample
+!EOC
+
+!------------------------------------------------------------------------------
+!BOP
+!
+! !IROUTINE: Accumulate_Samples_14CO
+!
+! !DESCRIPTION: Adds each step to the selected observations using the overlap
+!  duration.
+!\\
+!\\
+! !INTERFACE:
+!
+  SUBROUTINE Accumulate_Samples_14CO( State_Diag, State_Chm, State_Grid, State_Met, &
+                                 Current, Time_Step, prtLog, RC )
+!
+! !USES:
+!
+    USE ErrCode_Mod
+    USE State_Chm_Mod, ONLY : ChmState
+    USE State_Grid_Mod, ONLY : GrdState
+    USE State_Met_Mod, ONLY : MetState
+!
+! !INPUT/OUTPUT PARAMETERS:
+!
+    TYPE(DgnState), INTENT(INOUT) :: State_Diag       ! Diagnostic state
+!
+! !INPUT PARAMETERS:
+!
+    TYPE(ChmState), INTENT(IN) :: State_Chm           ! Chemistry state
+    TYPE(GrdState), INTENT(IN) :: State_Grid          ! Grid state
+    TYPE(MetState), INTENT(IN) :: State_Met           ! Meteorology state
+    REAL(f8), INTENT(IN) :: Current                   ! Current model time [seconds since 1970-01-01]
+    INTEGER, INTENT(IN) :: Time_Step                  ! Transport time step [s]
+    LOGICAL, INTENT(IN) :: prtLog       ! Print diagnostics on the root process?
+!
+! !OUTPUT PARAMETERS:
+!
+    INTEGER, INTENT(OUT) :: RC                        ! Success or failure?
+!
+!EOP
+!------------------------------------------------------------------------------
+!BOC
+    LOGICAL :: doSample
+    INTEGER :: I, J, L, N, R, S
+    REAL(f8) :: TsStart, TsEnd, Start, End, Weight
+
+    RC = GC_SUCCESS
+    DO N = 1, State_Diag%ObsPack_nObs
+
+       Start = State_Diag%ObsPack_Ival_Start(N)
+       End = State_Diag%ObsPack_Ival_End(N)
+       Weight = 1.0_f8
+
+       ! The driver samples after advancing the step that begins at Current.
+       TsStart = Current
+       TsEnd = Current + Time_Step
+       IF ( Start == End ) THEN
+          doSample = Start >= TsStart .AND. Start < TsEnd
+       ELSE
+          Weight = MAX(0.0_f8, MIN(TsEnd, End) - MAX(TsStart, Start))
+          doSample = Weight > 0.0_f8
+       ENDIF
+
+       IF ( doSample ) THEN
+          CALL ObsPack_14CO_Get_Indices(N, State_Diag, State_Grid, State_Met, I, J, L, RC)
+          IF ( RC /= GC_SUCCESS ) RETURN
+          IF ( I < 1 .OR. J < 1 .OR. L < 1 ) CYCLE
+
+          IF ( prtLog ) WRITE(6,'(i6,1x,i0)') N, State_Diag%ObsPack_14CO_Id(N)
+
+          !------------------------
+          ! Update sample counter
+          !------------------------
+          State_Diag%ObsPack_nSamples(N) = State_Diag%ObsPack_nSamples(N) + 1
+          IF ( End > Start ) State_Diag%ObsPack_Samp_Secs(N) = &
+                             State_Diag%ObsPack_Samp_Secs(N) + Weight
+
+          !-----------------------
+          ! Archive species
+          !-----------------------
+
+          ! Loop over the # of requested species
+          DO R = 1, State_Diag%ObsPack_nSpecies
+
+             ! Get the proper index for State_Chm%Species
+             S = State_Diag%ObsPack_Species_Ind(R)
+
+             ! Add the species concentration
+             !%%% TODO: Maybe do an in-line unit conversion to avoid
+             !%%% converting units for all species if we are only saving
+             !%%% out a few.
+             State_Diag%ObsPack_Species(N,R) =                               &
+             State_Diag%ObsPack_Species(N,R) + Weight * State_Chm%Species(S)%Conc(I,J,L)
+          ENDDO
+
+          !-----------------------
+          ! Archive met fields
+          !-----------------------
+          State_Diag%ObsPack_U(N)   = State_Diag%ObsPack_U(N)                &
+                                    + Weight * State_Met%U(I,J,L)
+
+          State_Diag%ObsPack_V(N)   = State_Diag%ObsPack_V(N)                &
+                                    + Weight * State_Met%V(I,J,L)
+
+          State_Diag%ObsPack_BLH(N) = State_Diag%ObsPack_BLH(N)              &
+                                    + Weight * State_Met%PBLH(I,J)
+
+          State_Diag%ObsPack_Q(N)   = State_Diag%ObsPack_Q(N)                &
+                                    + Weight * State_Met%SPHU(I,J,L)
+
+          State_Diag%ObsPack_P(N)   = State_Diag%ObsPack_P(N)                &
+                                    + Weight * State_Met%PMID(I,J,L)
+
+          State_Diag%ObsPack_T(N)   = State_Diag%ObsPack_T(N)                &
+                                    + Weight * State_Met%T(I,J,L)
+
+       ENDIF
+    ENDDO
+
+  END SUBROUTINE Accumulate_Samples_14CO
+!EOC
+!------------------------------------------------------------------------------
+!                  GEOS-Chem Global Chemical Transport Model                  !
+!------------------------------------------------------------------------------
+!BOP
+!
+! !IROUTINE: ObsPack_14CO_Get_Indices
+!
+! !DESCRIPTION: Subroutine ObsPack\_GET\_GRID\_INDICES returns the
+!  grid box indices (I, J, L) corresponding to the input point
+!  defined by longitude, latitude, altitude.
+!\\
+!\\
+! !INTERFACE:
+!
+  SUBROUTINE ObsPack_14CO_Get_Indices( iObs, State_Diag, State_Grid, State_Met, &
+                                  I, J, L, RC )
+!
+! !USES:
+!
+    USE ErrCode_Mod
+    USE State_Diag_Mod, ONLY : DgnState
+    USE State_Grid_Mod, ONLY : GrdState
+    USE State_Met_Mod,  ONLY : MetState
+!
+! !INPUT PARAMETERS:
+!
+    INTEGER,        INTENT(IN)  :: iObs         ! ObsPack Observation number
+    TYPE(DgnState), INTENT(IN)  :: State_Diag   ! Diagnostics State object
+    TYPE(GrdState), INTENT(IN)  :: State_Grid   ! Grid State object
+    TYPE(MetState), INTENT(IN)  :: State_Met    ! Meteorology State object
+!
+! !OUTPUT PARAMETERS:
+!
+    INTEGER,        INTENT(OUT) :: I, J, L      ! Lon, lat, level indices
+    INTEGER,        INTENT(OUT) :: RC           ! Success or failure?
+!
+! !REMARKS:
+!
+! !REVISION HISTORY:
+!  5 Jun 2015 - A. Jacobson - First version
+!  3 Mar 2017 - A. Jacobson - Update to v11 (use State_Met%BXHEIGHT instead of my own hypsometry)
+!  See https://github.com/geoschem/geos-chem for complete history
+!EOP
+!------------------------------------------------------------------------------
+!BOC
+!
+! !LOCAL VARIABLES:
+!
+    INTEGER             :: idx, I0, J0
+    REAL(f8)            :: Z
+
+    !
+    CHARACTER(LEN=255)  :: ErrMsg, ThisLoc
+
+    !========================================================================
+    ! ObsPack_14CO_Get_Indices begins here!
+    !========================================================================
+
+    ! Initialize
+    RC      = GC_SUCCESS
+    ErrMsg  = ''
+    ThisLoc = ' -> at ObsPack_14CO_Get_Indices (in module ObsPack/obspack_mod.F90'
+
+    !-----------------------------------------------------------------------
+    ! Exit with error if the observations have invalid lon/lat/alt values
+    !-----------------------------------------------------------------------
+    IF ( State_Diag%ObsPack_Longitude(iObs) <    -180.0_f8   .or.            &
+         State_Diag%ObsPack_Longitude(iObs) >     180.0_f8   .or.            &
+         State_Diag%ObsPack_Latitude(iObs)  <     -90.0_f8   .or.            &
+         State_Diag%ObsPack_Latitude(iObs)  >      90.0_f8   .or.            &
+         State_Diag%ObsPack_Altitude(iObs)  <   -1000.0_f8   .or.            &
+         State_Diag%ObsPack_Altitude(iObs)  >  200000.0_f8 ) THEN
+
+       ! Print error message and exit
+       I = -1
+       J = -1
+       L = -1
+       CALL GC_Error( ErrMsg, Rc, ThisLoc )
+       RETURN
+    ENDIF
+
+    ! Added correct definitions for I and J based on nested regions
+    ! (lds, 8/25/11)
+    I0 = State_Grid%XMinOffset
+    J0 = State_Grid%YMinOffset
+
+    !-----------------------------------------------------------------------
+    ! Find I corresponding to the ObsPack longitude value
+    !-----------------------------------------------------------------------
+    I = INT( ( State_Diag%ObsPack_Longitude(iObs) + 180.0_f8                 &
+                                                  - ( I0 * State_Grid%DX ) ) &
+                                                  / State_Grid%DX + 1.5d0  )
+
+    ! Handle date line correctly (bmy, 4/23/04)
+    IF ( I > State_Grid%NX ) I = I - State_Grid%NX
+
+    !-----------------------------------------------------------------------
+    ! Find J corresponding to the ObsPack latitude value
+    !-----------------------------------------------------------------------
+    J = INT( ( State_Diag%ObsPack_Latitude(iObs)  +  90.0_f8                 &
+                                                  - ( J0 * State_Grid%DY ) ) &
+                                                  / State_Grid%DY + 1.5d0  )
+
+    !-----------------------------------------------------------------------
+    ! Find L corresponding to the ObsPack altitude value
+    !-----------------------------------------------------------------------
+    Z = 0.0_f8
+    DO L = 1, State_Grid%NZ
+       Z = Z + State_Met%BXHEIGHT(I,J,L)
+       IF ( Z >= State_Diag%ObsPack_Altitude(iObs) ) RETURN
+    ENDDO
+
+    !========================================================================
+    ! Issue error message if we get here.
+    !========================================================================
+    !WRITE (6,*) 'At I,J =',i,j
+    !FLUSH(6)
+
+    DO L = 1,State_Grid%NZ
+       Z=Z+State_Met%BXHEIGHT(I,J,L)
+       WRITE (6,*) L,' bxheight and z:', State_Met%BXHEIGHT(I,J,L),Z
+    ENDDO
+    WRITE( ErrMsg, 100 ) State_Diag%ObsPack_Altitude(iObs), Z,               &
+                         State_Diag%ObsPack_Latitude(iObs),                  &
+                         State_Diag%ObsPack_Longitude
+100 FORMAT( "Altitude ",f11.4, "m exceeds TOA of ",f11.4,"m at ",f11.4,"N,",f11.4,"E" )
+
+    CALL GC_Error( ErrMsg, RC, ThisLoc )
+
+  END SUBROUTINE ObsPack_14CO_Get_Indices
+!EOC
+
 END MODULE ObsPack_Mod

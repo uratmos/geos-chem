@@ -354,6 +354,17 @@ def expand_restart_file_names(paths, args, run_info):
     run_info : dict : Output from function get_run_info
     """
 
+    # 14CO starts from a local restart supplied by the user.
+    if run_info["sim"].lower() == "14co":
+        local_restarts = [path for path in paths["missing"]
+                          if os.path.basename(path).startswith("GEOSChem.Restart.")]
+        if local_restarts:
+            print("Skipping download of the 14CO restart. Supply a checkpoint or run "
+                  "one of the optional zero-restart scripts in Restarts/.",
+                  file=sys.stderr)
+            paths["missing"] = [path for path in paths["missing"] if path not in local_restarts]
+        return paths
+
     # Get the name of the remote restart file for this simulation
     remote_rst = get_remote_restart_filename(
         paths["local_prefix"],
